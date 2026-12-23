@@ -1,4 +1,4 @@
-﻿import { Router } from 'express'
+import { Router } from 'express'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
@@ -22,11 +22,19 @@ adminFamilyRouter.get('/', async (req, res, next) => {
       prisma.user.findMany({
         where: {
           role: 'CUSTOMER',
-          familyMembers: { some: members },
-          ...(q ? { OR: [
-            { name: { contains: q, mode: 'insensitive' as const } },
-            { email: { contains: q, mode: 'insensitive' as const } },
-          ] } : {}),
+          AND: [
+            // family profile ya caregiver link, dono wale customers
+            { OR: [
+              { familyMembers: { some: members } },
+              { id: { in: (await prisma.caregiverAccess.findMany({
+                where: { status: { in: ['requested', 'approved'] } }, select: { ownerId: true },
+              })).map((a) => a.ownerId) } },
+            ] },
+            ...(q ? [{ OR: [
+              { name: { contains: q, mode: 'insensitive' as const } },
+              { email: { contains: q, mode: 'insensitive' as const } },
+            ] }] : []),
+          ],
         },
         select: { id: true, name: true, email: true, _count: { select: { familyMembers: { where: members } } } },
         orderBy: { name: 'asc' },
@@ -96,12 +104,13 @@ adminFamilyRouter.post('/access/:id/revoke', async (req, res, next) => {
     const reason = String(req.body?.reason || '').trim().slice(0, 300)
     if (!reason) throw new HttpError(400, 'Reason is required')
     const existing = await prisma.caregiverAccess.findUnique({ where: { id: String(req.params.id) } })
-    if (!existing || existing.status !== 'approved') throw new HttpError(404, 'Approved access not found')
+    if (!existing || !['requested', 'approved'].includes(existing.status)) throw new HttpError(404, 'Active request not found')
 
     await prisma.caregiverAccess.update({
       where: { id: existing.id },
       data: {
-        status: 'revoked', revokedAt: new Date(),
+        status: existing.status === 'requested' ? 'rejected' : 'revoked',
+        revokedAt: existing.status === 'requested' ? null : new Date(),
         viewHealth: false, manageMedications: false, manageReminders: false, viewPrescriptions: false,
       },
     })
@@ -115,9 +124,9 @@ adminFamilyRouter.post('/access/:id/revoke', async (req, res, next) => {
       await notifyCustomer({
         customerId,
         type: 'caregiver_revoked',
-        title: 'Caregiver access removed',
-        body: 'Caregiver access was removed by Hera support.',
-        data: { kind: 'caregiver_access', accessId: existing.id, status: 'revoked' },
+        title: existing.status === 'requested' ? 'Caregiver request rejected' : 'Caregiver access removed',
+        body: existing.status === 'requested' ? 'A caregiver request was rejected by Hera support.' : 'Caregiver access was removed by Hera support.',
+        data: { kind: 'caregiver_access', accessId: existing.id, status: existing.status === 'requested' ? 'rejected' : 'revoked' },
       })
     }
     res.json({ ok: true })
