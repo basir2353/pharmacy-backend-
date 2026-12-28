@@ -1,3 +1,4 @@
+
 import {
   buildCurrencyConfig,
   normalizeCurrency,
@@ -34,10 +35,16 @@ export type MobileAiMessage = {
   text: string
 }
 
+export type MobileHealthTip = {
+  id: string
+  title: string
+  body: string
+  icon: string
+}
+
 export type MobileConfig = {
   heroLight: string
   heroBold: string
-  /** Legacy symbol token for older app builds. Prefer currencyConfig.code. */
   currency: AppCurrency
   currencyCode: 'PKR' | 'USD'
   currencyConfig: CurrencyConfig
@@ -45,6 +52,7 @@ export type MobileConfig = {
   deliveryOptions: MobileDeliveryOption[]
   paymentMethods: MobilePaymentMethod[]
   aiMessages: MobileAiMessage[]
+  healthTips: MobileHealthTip[]
   tracking: {
     riderName: string
     expressEtaMinutes: number
@@ -65,6 +73,8 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
     { id: 'order', label: 'Order', icon: 'bag-outline', href: '/(tabs)/cart' },
     { id: 'pharmacy', label: 'Pharmacy', icon: 'location-outline', href: '/pharmacies' },
     { id: 'reminder', label: 'Reminder', icon: 'time-outline', href: '/reminders' },
+    { id: 'rx', label: 'Rx History', icon: 'document-text-outline', href: '/prescriptions' },
+    { id: 'favorites', label: 'Favorites', icon: 'heart-outline', href: '/favorites' },
   ],
   deliveryOptions: [
     { id: 'standard', title: 'Standard', eta: '45-60 min', priceLabel: 'From charges' },
@@ -93,6 +103,26 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
       text: 'I can search this pharmacy’s catalog for matching products. For medical advice, dosages, or side effects, please use Pharmacist Chat or speak with a doctor.',
     },
   ],
+  healthTips: [
+    {
+      id: 'hydrate',
+      title: 'Stay hydrated',
+      body: 'Drink water regularly, especially when taking medicines that need food or fluids.',
+      icon: 'water-outline',
+    },
+    {
+      id: 'rx-safety',
+      title: 'Rx safety first',
+      body: 'Never share prescription medicines. Upload your Rx so a pharmacist can verify it.',
+      icon: 'shield-checkmark-outline',
+    },
+    {
+      id: 'reminders',
+      title: 'Never miss a dose',
+      body: 'Set refill and dose reminders so chronic medicines stay on schedule.',
+      icon: 'alarm-outline',
+    },
+  ],
   tracking: {
     riderName: 'Alex',
     expressEtaMinutes: 25,
@@ -110,7 +140,7 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
       method?.type === 'credit_card' ||
       (method?.type === 'card' && /test/i.test(String(method.detail ?? ''))),
   )
-  // Replace legacy Apple Pay / saved Visa configs with debit + credit + COD.
+
   if (!list.length || !hasSimCards) {
     return DEFAULT_MOBILE_CONFIG.paymentMethods
   }
@@ -143,6 +173,7 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
   const hasDebit = withCod.some((method) => method.type === 'debit_card' || method.id === 'debit')
   const hasCredit = withCod.some((method) => method.type === 'credit_card' || method.id === 'credit')
   const next = [...withCod]
+
   if (!hasDebit) next.push({ id: 'debit', type: 'debit_card', label: 'Debit Card' })
   if (!hasCredit) next.push({ id: 'credit', type: 'credit_card', label: 'Credit Card' })
   return next
@@ -152,16 +183,19 @@ function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
 function sanitizeAiMessages(raw: unknown): MobileAiMessage[] {
   const list = Array.isArray(raw) ? (raw as MobileAiMessage[]) : []
   if (!list.length) return DEFAULT_MOBILE_CONFIG.aiMessages
+
   const unsafe = list.some((message) =>
     /\b(commonly recommended|what should i take|side effects|1 tablet|times a day)\b/i.test(
       String(message?.text ?? ''),
     ),
   )
+
   return unsafe ? DEFAULT_MOBILE_CONFIG.aiMessages : list
 }
 
 export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown): MobileConfig {
   const currencyConfig = buildCurrencyConfig(currencyOverride ?? 'PKR')
+
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
       ...DEFAULT_MOBILE_CONFIG,
@@ -170,10 +204,16 @@ export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown):
       currencyConfig,
     }
   }
-  const value = raw as Partial<MobileConfig> & { currency?: unknown; currencyCode?: unknown }
+
+  const value = raw as Partial<MobileConfig> & {
+    currency?: unknown
+    currencyCode?: unknown
+  }
+
   const resolved = buildCurrencyConfig(
     currencyOverride ?? value.currencyCode ?? value.currency ?? currencyConfig.code,
   )
+
   return {
     heroLight: value.heroLight?.trim() || DEFAULT_MOBILE_CONFIG.heroLight,
     heroBold: value.heroBold?.trim() || DEFAULT_MOBILE_CONFIG.heroBold,
@@ -188,6 +228,9 @@ export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown):
       : DEFAULT_MOBILE_CONFIG.deliveryOptions,
     paymentMethods: normalizePaymentMethods(value.paymentMethods),
     aiMessages: sanitizeAiMessages(value.aiMessages),
+    healthTips: Array.isArray(value.healthTips) && value.healthTips.length
+      ? value.healthTips
+      : DEFAULT_MOBILE_CONFIG.healthTips,
     tracking: {
       riderName: value.tracking?.riderName?.trim() || DEFAULT_MOBILE_CONFIG.tracking.riderName,
       expressEtaMinutes: Number(value.tracking?.expressEtaMinutes) || DEFAULT_MOBILE_CONFIG.tracking.expressEtaMinutes,

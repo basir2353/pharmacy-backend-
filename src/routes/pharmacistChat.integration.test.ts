@@ -212,9 +212,13 @@ test('AI chat uses local assistant without provider and redirects clinical quest
   const previousProvider = process.env.AI_PROVIDER
   const previousOpenAi = process.env.OPENAI_API_KEY
   const previousAiKey = process.env.AI_API_KEY
+  const previousGemini = process.env.GEMINI_API_KEY
+  const previousGoogle = process.env.GOOGLE_API_KEY
   delete process.env.AI_PROVIDER
   delete process.env.OPENAI_API_KEY
   delete process.env.AI_API_KEY
+  delete process.env.GEMINI_API_KEY
+  delete process.env.GOOGLE_API_KEY
   try {
     const clinical = await api('POST', '/ai/chat', {
       headers: authHeader(customer, 'CUSTOMER'),
@@ -246,5 +250,9 @@ test('AI chat uses local assistant without provider and redirects clinical quest
     else process.env.OPENAI_API_KEY = previousOpenAi
     if (previousAiKey == null) delete process.env.AI_API_KEY
     else process.env.AI_API_KEY = previousAiKey
+    if (previousGemini == null) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = previousGemini
+    if (previousGoogle == null) delete process.env.GOOGLE_API_KEY
+    else process.env.GOOGLE_API_KEY = previousGoogle
   }
 })

@@ -2,6 +2,9 @@ import type { Product, Store } from '@prisma/client'
 import { prisma } from '../lib/prisma.js'
 import { mapCatalogProduct } from './catalogMap.js'
 import { sellableStock } from './inventory.js'
+import { COMPANY_ALTERNATIVE_WARNING } from './alternativeWarning.js'
+
+export { COMPANY_ALTERNATIVE_WARNING }
 
 export type MatchTier = 'exact' | 'same_strength' | 'same_form' | 'formula_only'
 
@@ -26,7 +29,7 @@ export type IdentifiedMedicine = {
 }
 
 const SAFETY_NOTE =
-  'Same-formula listings are based on the recorded active ingredient (generic name). They are not a clinical interchangeability claim. Confirm any substitution with a pharmacist or healthcare professional.'
+  `${COMPANY_ALTERNATIVE_WARNING} Same-formula catalog listings are based on the recorded active ingredient (generic name). They are not pharmacist-approved alternatives and are not a clinical interchangeability claim.`
 
 export function normalizeFormula(value: string) {
   return value
@@ -231,6 +234,8 @@ export async function findMedicineAlternatives(input: {
         ? `No medicine matched “${hint}”. Try another scan or search by name.`
         : 'No medicine could be identified from this scan.',
       safetyNote: SAFETY_NOTE,
+      catalogMatchOnly: true,
+      clinicalApprovalRequired: true,
       queryUsed: rawHint || hint,
     }
   }
@@ -257,6 +262,8 @@ export async function findMedicineAlternatives(input: {
       message:
         'Active ingredient / formula is not recorded for this medicine, so alternatives could not be verified.',
       safetyNote: SAFETY_NOTE,
+      catalogMatchOnly: true,
+      clinicalApprovalRequired: true,
       queryUsed: rawHint || hint,
     }
   }
@@ -352,6 +359,8 @@ export async function findMedicineAlternatives(input: {
     formulaVerified: true,
     message,
     safetyNote: SAFETY_NOTE,
+    catalogMatchOnly: true,
+    clinicalApprovalRequired: true,
     queryUsed: rawHint || identified.name,
   }
 }

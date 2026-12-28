@@ -1,7 +1,10 @@
 import type { AuthUser } from '../lib/auth.js'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
+import { notifyCustomer } from './notifications.js'
 import { accessibleStoreIds, assertStoreAccess } from './permissions.js'
+import { chatPositionFilter, loadChatPage } from './chatPagination.js'
+import { summarizeConversations } from './conversationHistory.js'
 
 export const PHARMACIST_MESSAGE_MAX = 1000
 
@@ -161,42 +164,81 @@ function mapThreadPayload(thread: {
   }
 }
 
+async function readChatPage(threadId: string, input: {
+  before?: string
+  afterCursor?: string
+  after?: string
+  limit: number
+}) {
+  const page = await loadChatPage(({ position, afterDate, direction, take }) => prisma.message.findMany({
+    where: {
+      threadId,
+      ...(position ? chatPositionFilter(position, direction === 'asc' ? 'after' : 'before') : {}),
+      ...(afterDate ? { createdAt: { gt: afterDate } } : {}),
+    },
+    orderBy: [{ createdAt: direction }, { id: direction }],
+    take,
+  }), input)
+  return { ...page, messages: page.messages.map(mapChatMessage) }
+}
+
 export async function getCustomerThreadForCustomer(customerId: string, storeId?: string | null) {
   const thread = await resolveCustomerThread(customerId, storeId)
-  const messages = await prisma.message.findMany({
-    where: { threadId: thread.id },
-    orderBy: { createdAt: 'asc' },
-    take: 200,
-  })
+  const page = await readChatPage(thread.id, { limit: 200 })
   return {
     thread: mapThreadPayload(thread),
-    messages: messages.map(mapChatMessage),
+    ...page,
   }
+}
+
+export async function listCustomerConversationHistory(customerId: string) {
+  const threads = await prisma.messageThread.findMany({
+    where: { customerId, messages: { some: {} } },
+    include: {
+      store: { select: { id: true, name: true, address: true, openUntil: true, pharmacist: true } },
+      messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1 },
+    },
+  })
+  const responseRows = await prisma.message.findMany({
+    where: { threadId: { in: threads.map((thread) => thread.id) } },
+    select: { threadId: true, from: true, createdAt: true },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  })
+  return summarizeConversations(threads.map((thread) => ({
+    ...thread, store: mapStoreSummary(thread.store),
+    responseMessages: responseRows.filter((row) => row.threadId === thread.id),
+  })))
+}
+
+/** Read a saved conversation even when its pharmacy no longer accepts messages. */
+export async function getCustomerConversationPage(customerId: string, threadId: string, before?: string) {
+  const thread = await prisma.messageThread.findFirst({
+    where: { id: threadId, customerId },
+    include: { store: true },
+  })
+  if (!thread) throw new HttpError(404, 'Conversation not found')
+  const page = await readChatPage(thread.id, { before, limit: 100 })
+  return { thread: mapThreadPayload(thread), ...page }
 }
 
 export async function listCustomerMessages(input: {
   customerId: string
   storeId?: string | null
   after?: string
+  before?: string
+  afterCursor?: string
   limit?: number
 }) {
   const thread = await resolveCustomerThread(input.customerId, input.storeId)
-  const take = Math.min(Math.max(input.limit ?? 100, 1), 200)
-  const afterDate = input.after ? new Date(input.after) : null
-  if (input.after && Number.isNaN(afterDate?.getTime())) {
-    throw new HttpError(400, 'Invalid after timestamp')
-  }
-
-  const messages = await prisma.message.findMany({
-    where: {
-      threadId: thread.id,
-      ...(afterDate ? { createdAt: { gt: afterDate } } : {}),
-    },
-    orderBy: { createdAt: 'asc' },
-    take,
+  const take = Math.min(Math.max(Math.trunc(input.limit ?? 100), 1), 200)
+  const page = await readChatPage(thread.id, {
+    before: input.before,
+    afterCursor: input.afterCursor,
+    after: input.after,
+    limit: take,
   })
 
-  if (!input.after && thread.unread > 0) {
+  if (!input.after && !input.afterCursor && !input.before && thread.unread > 0) {
     await prisma.messageThread.update({
       where: { id: thread.id },
       data: { unread: 0 },
@@ -207,7 +249,7 @@ export async function listCustomerMessages(input: {
     threadId: thread.id,
     storeId: thread.storeId,
     store: mapStoreSummary(thread.store),
-    messages: messages.map(mapChatMessage),
+    ...page,
   }
 }
 
@@ -258,7 +300,10 @@ export async function assertStaffCanAccessThread(user: AuthUser, threadId: strin
     return thread
   }
 
-  await assertStoreAccess(user, thread.storeId)
+  const access = await assertStoreAccess(user, thread.storeId, { roles: ['PHARMACIST'] })
+  if (user.role !== 'STAFF' || access.deskRole !== 'PHARMACIST') {
+    throw new HttpError(403, 'A verified pharmacist is required for this consultation')
+  }
   return thread
 }
 
@@ -291,6 +336,18 @@ export async function sendStaffMessage(input: {
   await prisma.messageThread.update({
     where: { id: thread.id },
     data: { unread: 0, online: true },
+  })
+
+  await notifyCustomer({
+    customerId: thread.customerId,
+    type: 'pharmacist_message',
+    title: 'Pharmacist reply',
+    body: 'Your pharmacist sent a new message. Open the conversation to read it.',
+    data: {
+      kind: 'pharmacist_message',
+      threadId: thread.id,
+      ...(thread.storeId ? { storeId: thread.storeId } : {}),
+    },
   })
 
   return mapChatMessage(created)

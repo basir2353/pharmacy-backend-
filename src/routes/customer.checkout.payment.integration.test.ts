@@ -240,7 +240,7 @@ test('Debit Card simulate + claim places paid order', async () => {
   createdOrderNumbers.push(String(placed.body?.id))
 })
 
-test('Debit Card accepts any valid Luhn card like a real authorize', async () => {
+test('Debit Card rejects unknown Luhn-valid cards and accepts only published test cards', async () => {
   const quote = await api('POST', '/orders/quote', {
     storeId,
     deliveryType: 'express',
@@ -249,20 +249,35 @@ test('Debit Card accepts any valid Luhn card like a real authorize', async () =>
   })
   assert.equal(quote.status, 200, quote.body?.message || 'quote failed')
 
-  const sim = await api('POST', '/payments/simulate', {
+  const unknown = await api('POST', '/payments/simulate', {
     amount: Number(quote.body?.total),
     method: 'debit_card',
     cardholderName: 'Ali Customer',
     cardNumber: '4242424242424242',
     expiry: '12/30',
     cvv: '123',
-    idempotencyKey: `it-debit-luhn-${suffix}`,
+    idempotencyKey: `it-debit-unknown-${suffix}`,
   })
-  assert.equal(sim.status, 200)
-  assert.equal(sim.body?.status, 'succeeded')
-  assert.equal(sim.body?.cardLast4, '4242')
-  assert.equal(sim.body?.testMode, false)
-  createdPaymentIds.push(String(sim.body?.id))
+  assert.equal(unknown.status, 200)
+  assert.equal(unknown.body?.status, 'failed')
+  assert.equal(unknown.body?.cardLast4, '4242')
+  assert.equal(unknown.body?.testMode, true)
+  createdPaymentIds.push(String(unknown.body?.id))
+
+  const published = await api('POST', '/payments/simulate', {
+    amount: Number(quote.body?.total),
+    method: 'debit_card',
+    cardholderName: 'Ali Customer',
+    cardNumber: '5555555555554444',
+    expiry: '12/30',
+    cvv: '123',
+    idempotencyKey: `it-debit-mastercard-${suffix}`,
+  })
+  assert.equal(published.status, 200)
+  assert.equal(published.body?.status, 'succeeded')
+  assert.equal(published.body?.cardLast4, '4444')
+  assert.equal(published.body?.testMode, true)
+  createdPaymentIds.push(String(published.body?.id))
 })
 
 test('Credit Card declined simulate does not create order', async () => {

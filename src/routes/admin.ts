@@ -1,5 +1,6 @@
-
+﻿
 import { Router } from 'express'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import multer from 'multer'
@@ -8,6 +9,7 @@ import { z } from 'zod'
 import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
 import { isPakistanCoordinate } from '../domain/pakistanLocation.js'
+import { missingPharmacyPublicationDetails } from '../domain/pharmacyPublication.js'
 import { isExpired, isValidExpiry, normalizeExpiry } from '../lib/expiry.js'
 import { HttpError, pageParams } from '../lib/http.js'
 import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
@@ -22,6 +24,7 @@ import {
   setActiveCurrencyCode,
 } from '../services/currency.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
+import { consultationPolicyConfigurationSchema, isCompleteConsultationPolicyConfiguration } from '../services/consultationPolicyConfig.js'
 import {
   listAdminCodSubmissions,
   listAdminDailySettlements,
@@ -43,6 +46,7 @@ import {
 } from '../services/deliveryProof.js'
 import {
   notifyCustomer,
+  notifyCustomersWithOpenOrders,
   notifyRiderInbox,
   revokeActionableRiderOrderNotifications,
 } from '../services/notifications.js'
@@ -81,6 +85,8 @@ import {
 } from '../services/masterData.js'
 import { buildSnapshot } from '../services/snapshot.js'
 import { sendStaffMessage } from '../services/pharmacistChat.js'
+import { answerPrescriptionClarification, listPharmacistClarifications } from '../services/consultationRecords.js'
+import { approvedLaunchLoyaltyRules, loyaltyPolicyActivationIssues, loyaltyPolicyRules } from '../services/loyaltyPolicy.js'
 
 const uploadDir = path.resolve('uploads/products')
 fs.mkdirSync(uploadDir, { recursive: true })
@@ -181,6 +187,281 @@ function zodFail(error: unknown) {
 
 export const adminRouter = Router()
 adminRouter.use(requireAuth, requireRole('ADMIN', 'STAFF'))
+
+// Financial rules remain inert drafts until a separately approved policy exists.
+adminRouter.get('/loyalty/defaults', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const effectiveFrom = new Date(Date.now() + 60_000).toISOString()
+    res.json({
+      rules: approvedLaunchLoyaltyRules(effectiveFrom),
+      pending: {
+        goldThreshold: false, platinumThreshold: false, qualifyingPeriod: false,
+        eligibleSpendFinalDefinition: false, fundingAllocation: false,
+        inactivityExpiryMonths: false,
+      },
+      notes: [
+        'Approved launch rules: 1 point per PKR 100, 1 point = PKR 1, 1% cashback, Silver default, Gold PKR 25,000, Platinum PKR 75,000, rolling 365 days, 100/100 referral points, 20% redemption cap, 12-month inactivity expiry, HERA-funded, stacking off.',
+        'Eligible spend is net merchandise after discount and item-level refunds, excluding delivery, tax, and fees.',
+        'Incomplete drafts still cannot activate. Super Admin records the approval reference before enabling a complete policy.',
+      ],
+    })
+  } catch (error) { next(error) }
+})
+
+adminRouter.get('/loyalty/policies', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const policies = await prisma.loyaltyPolicy.findMany({ orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100 })
+    res.json({ policies })
+  } catch (error) { next(error) }
+})
+
+adminRouter.post('/loyalty/policies', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const body = z.object({ version: z.string().trim().min(1).max(80), rules: loyaltyPolicyRules }).strict().parse(req.body)
+    const policy = await prisma.loyaltyPolicy.create({ data: { version: body.version, rules: body.rules, enabled: false,
+      approvalReference: null, approvedAt: null } })
+    await prisma.auditLog.create({ data: { actorId: req.user!.id, action: 'loyalty.policy.draft',
+      detail: `Created disabled loyalty policy ${policy.version}` } })
+    res.status(201).json({ policy, state: 'draft_disabled' })
+  } catch (error) { next(zodFail(error)) }
+})
+
+adminRouter.get('/loyalty/policies/:policyId/tiers', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const policy = await prisma.loyaltyPolicy.findUnique({ where: { id: req.params.policyId }, select: { id: true } })
+    if (!policy) throw new HttpError(404, 'Loyalty policy not found')
+    const tiers = await prisma.loyaltyTier.findMany({ where: { policyId: policy.id }, orderBy: [{ name: 'asc' }, { id: 'asc' }] })
+    res.json({ tiers })
+  } catch (error) { next(error) }
+})
+
+adminRouter.post('/loyalty/policies/:policyId/tiers', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const body = z.object({ name: z.string().trim().min(1).max(80),
+      minEligibleSpendMinor: z.number().int().nonnegative().max(1_000_000_000).optional(),
+      minNetPurchasePointsMinor: z.number().int().nonnegative().max(1_000_000_000).optional() }).strict().parse(req.body)
+    const threshold = body.minEligibleSpendMinor ?? body.minNetPurchasePointsMinor
+    if (threshold == null) throw new HttpError(400, 'An eligible-spend threshold is required')
+    const policy = await prisma.loyaltyPolicy.findUnique({ where: { id: req.params.policyId }, select: { id: true, enabled: true } })
+    if (!policy) throw new HttpError(404, 'Loyalty policy not found')
+    if (policy.enabled) throw new HttpError(409, 'Membership tiers can only be edited while the policy is disabled')
+    const tier = await prisma.loyaltyTier.create({ data: { policyId: policy.id, name: body.name,
+      eligibility: { minEligibleSpendMinor: threshold } } })
+    await prisma.auditLog.create({ data: { actorId: req.user!.id, action: 'loyalty.tier.draft',
+      detail: `Created disabled loyalty tier ${tier.name} on policy ${policy.id}` } })
+    res.status(201).json({ tier, state: 'draft_disabled' })
+  } catch (error) { next(zodFail(error)) }
+})
+
+adminRouter.post('/loyalty/policies/:policyId/silver-default', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const policy = await prisma.loyaltyPolicy.findUnique({ where: { id: req.params.policyId }, select: { id: true, enabled: true } })
+    if (!policy) throw new HttpError(404, 'Loyalty policy not found')
+    if (policy.enabled) throw new HttpError(409, 'Membership tiers can only be edited while the policy is disabled')
+    const existing = await prisma.loyaltyTier.findUnique({ where: { policyId_name: { policyId: policy.id, name: 'Silver' } } })
+    const tier = existing ?? await prisma.loyaltyTier.create({ data: { policyId: policy.id, name: 'Silver',
+      eligibility: { minEligibleSpendMinor: 0 } } })
+    await prisma.auditLog.create({ data: { actorId: req.user!.id, action: 'loyalty.tier.silver_default',
+      detail: `Ensured Silver default tier on policy ${policy.id}` } })
+    res.status(existing ? 200 : 201).json({ tier, state: 'draft_disabled' })
+  } catch (error) { next(error) }
+})
+
+adminRouter.post('/loyalty/policies/:policyId/approve', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    if (process.env.HERA_LOYALTY_POLICY_APPROVAL_ENABLED !== '1') {
+      throw new HttpError(409, 'Loyalty policy activation is disabled in this environment')
+    }
+    const body = z.object({ approvalReference: z.string().trim().min(1).max(200) }).strict().parse(req.body)
+    const policy = await prisma.loyaltyPolicy.findUnique({ where: { id: req.params.policyId } })
+    if (!policy) throw new HttpError(404, 'Loyalty policy not found')
+    const rules = loyaltyPolicyRules.safeParse(policy.rules)
+    if (!rules.success || new Date(rules.data.effectiveFrom).getTime() <= Date.now()) {
+      throw new HttpError(409, 'A valid, non-retroactive policy draft is required')
+    }
+    const blockers = loyaltyPolicyActivationIssues(rules.data)
+    if (blockers.length) {
+      throw new HttpError(409, `Loyalty policy cannot be activated: ${blockers.join('; ')}`)
+    }
+    const tiers = await prisma.loyaltyTier.findMany({ where: { policyId: policy.id }, select: { name: true, eligibility: true } })
+    const byName = new Map(tiers.map((tier) => [tier.name.trim().toLowerCase(), tier.eligibility as { minEligibleSpendMinor?: number }]))
+    if (!byName.has('silver') || !byName.has('gold') || !byName.has('platinum')) {
+      throw new HttpError(409, 'Silver, Gold, and Platinum tiers must be recorded before activation')
+    }
+    if (byName.get('silver')?.minEligibleSpendMinor !== 0 ||
+      byName.get('gold')?.minEligibleSpendMinor !== rules.data.membership?.goldEligibleSpendMinor ||
+      byName.get('platinum')?.minEligibleSpendMinor !== rules.data.membership?.platinumEligibleSpendMinor) {
+      throw new HttpError(409, 'Recorded tier thresholds must match the approved eligible-spend rules')
+    }
+    const enabled = await prisma.$transaction(async (tx) => {
+      const otherActive = await tx.loyaltyPolicy.findFirst({ where: { enabled: true, id: { not: policy.id } }, select: { id: true } })
+      if (otherActive) throw new HttpError(409, 'Disable the previous policy through its recorded policy process first')
+      const updated = await tx.loyaltyPolicy.update({ where: { id: policy.id }, data: {
+        enabled: true, approvalReference: body.approvalReference, approvedAt: new Date(),
+      } })
+      await tx.auditLog.create({ data: { actorId: req.user!.id, action: 'loyalty.policy.approve',
+        detail: `Enabled loyalty policy ${policy.version} with approved reference` } })
+      return updated
+    }, { isolationLevel: 'Serializable' })
+    res.json({ policy: enabled, state: 'enabled_by_explicit_approval' })
+  } catch (error) { next(zodFail(error)) }
+})
+
+adminRouter.get('/loyalty/reconciliation', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const policies = await prisma.loyaltyPolicy.findMany({ where: { enabled: true } })
+    const policy = policies.length === 1 ? policies[0] : null
+    const rules = policy ? loyaltyPolicyRules.safeParse(policy.rules) : null
+    const grouped = await prisma.loyaltyLedgerEntry.groupBy({
+      by: ['bucket', 'kind'], _sum: { amount: true }, _count: { _all: true },
+    })
+    res.json({
+      fundingSource: rules?.success ? rules.data.fundingSource ?? null : null,
+      policyVersion: policy?.version ?? null,
+      buckets: grouped.map((row) => ({ bucket: row.bucket, kind: row.kind, amount: row._sum.amount?.toFixed(2) ?? '0.00', count: row._count._all })),
+    })
+  } catch (error) { next(error) }
+})
+
+adminRouter.get('/consultations/video-status', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const { consultationVideoUsageStatus } = await import('../services/consultationVideoCall.js')
+    res.json(await consultationVideoUsageStatus())
+  } catch (error) { next(error) }
+})
+
+adminRouter.get('/consultations/policies', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    // to_jsonb keeps this read compatible before and after the additive config migration.
+    const rows = await prisma.$queryRaw<Array<{ policy: Record<string, unknown> }>>`
+      SELECT to_jsonb(policy) AS policy FROM "ConsultationSchedulePolicy" policy
+      ORDER BY policy."version" DESC, policy."id" DESC LIMIT 100
+    `
+    const policies = rows.map((row) => row.policy)
+    res.json({ policies })
+  } catch (error) { next(error) }
+})
+
+adminRouter.post('/consultations/policies', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    const body = z.object({ version: z.string().trim().min(1).max(80),
+      cancellationLeadMinutes: z.number().int().min(0).max(10080).nullable().optional(),
+      rescheduleLeadMinutes: z.number().int().min(0).max(10080).nullable().optional(),
+      slotDurationMinutes: z.number().int().positive().nullable().optional(),
+      consultationFee: z.string().regex(/^\d{1,10}(\.\d{1,2})?$/).nullable().optional(),
+      feeCurrency: z.string().regex(/^[A-Z]{3}$/).nullable().optional(),
+      timeZone: z.string().trim().min(1).max(100).nullable().optional(),
+      operatingHours: z.array(z.object({ weekday: z.number().int().min(0).max(6),
+        startLocal: z.string(), endLocal: z.string() }).strict()).max(100).nullable().optional(),
+      noShowAfterMinutes: z.number().int().min(1).max(180).nullable().optional(),
+      noShowLimitCount: z.number().int().min(1).max(20).nullable().optional(),
+      noShowWindowDays: z.number().int().min(1).max(365).nullable().optional(),
+      bookingPauseDays: z.number().int().min(1).max(365).nullable().optional(),
+      minNoticeMinutes: z.number().int().min(0).max(10080).nullable().optional(),
+      bookingHorizonDays: z.number().int().min(1).max(90).nullable().optional(),
+      responseTargetMinutes: z.number().int().min(1).max(240).nullable().optional(),
+      consultationRetentionYears: z.number().int().min(1).max(30).nullable().optional(),
+      ordinaryChatRetentionMonths: z.number().int().min(1).max(120).nullable().optional() }).strict().parse(req.body)
+    const config = consultationPolicyConfigurationSchema.parse({
+      slotDurationMinutes: body.slotDurationMinutes ?? null,
+      feeAmount: body.consultationFee ?? null,
+      feeCurrency: body.feeCurrency ?? null,
+      timeZone: body.timeZone ?? null,
+      operatingHours: body.operatingHours ?? null,
+    })
+    let policy: Record<string, unknown>
+    try {
+      const rows = await prisma.$queryRaw<Array<Record<string, unknown>>>`
+        INSERT INTO "ConsultationSchedulePolicy"
+          ("id", "version", "enabled", "approvalReference", "approvedAt", "cancellationLeadMinutes", "rescheduleLeadMinutes",
+           "slotDurationMinutes", "consultationFee", "feeCurrency", "timeZone", "operatingHours",
+           "noShowAfterMinutes", "noShowLimitCount", "noShowWindowDays", "bookingPauseDays", "minNoticeMinutes",
+           "bookingHorizonDays", "responseTargetMinutes", "consultationRetentionYears", "ordinaryChatRetentionMonths")
+        VALUES (${randomUUID()}, ${body.version}, false, NULL, NULL, ${body.cancellationLeadMinutes ?? null}, ${body.rescheduleLeadMinutes ?? null},
+          ${config.slotDurationMinutes}, ${config.feeAmount}::numeric, ${config.feeCurrency}, ${config.timeZone},
+          ${config.operatingHours === null ? null : JSON.stringify(config.operatingHours)}::jsonb,
+          ${body.noShowAfterMinutes ?? null}, ${body.noShowLimitCount ?? null}, ${body.noShowWindowDays ?? null},
+          ${body.bookingPauseDays ?? null}, ${body.minNoticeMinutes ?? null}, ${body.bookingHorizonDays ?? null},
+          ${body.responseTargetMinutes ?? null}, ${body.consultationRetentionYears ?? null}, ${body.ordinaryChatRetentionMonths ?? null})
+        RETURNING *
+      `
+      policy = rows[0]
+      await prisma.auditLog.create({ data: { actorId: req.user!.id, action: 'consultation.policy.draft',
+        detail: `Created disabled consultation policy ${body.version}` } })
+    } catch (error) {
+      const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+      const meta = typeof error === 'object' && error !== null && 'meta' in error &&
+        typeof error.meta === 'object' && error.meta !== null ? error.meta : undefined
+      const databaseCode = meta && 'code' in meta ? meta.code : undefined
+      if (code === 'P2010' && databaseCode === '42703') {
+        throw new HttpError(409, 'Consultation policy configuration migration is required before saving drafts')
+      }
+      throw error
+    }
+    res.status(201).json({ policy, state: 'draft_disabled' })
+  } catch (error) { next(zodFail(error)) }
+})
+
+adminRouter.post('/consultations/policies/:policyId/approve', async (req, res, next) => {
+  try {
+    assertSuperAdmin(req.user!)
+    if (process.env.HERA_CONSULTATION_POLICY_APPROVAL_ENABLED !== '1') {
+      throw new HttpError(409, 'Consultation scheduling activation is disabled in this environment')
+    }
+    const body = z.object({ approvalReference: z.string().trim().min(1).max(200) }).strict().parse(req.body)
+    const rows = await prisma.$queryRaw<Array<{ policy: Record<string, unknown> }>>`
+      SELECT to_jsonb(policy) AS policy FROM "ConsultationSchedulePolicy" policy WHERE policy."id" = ${req.params.policyId}
+    `
+    const policy = rows[0]?.policy
+    if (!policy) throw new HttpError(404, 'Consultation policy not found')
+    const configuration = {
+      slotDurationMinutes: policy.slotDurationMinutes ?? null,
+      feeAmount: policy.consultationFee === null || policy.consultationFee === undefined ? null : String(policy.consultationFee),
+      feeCurrency: policy.feeCurrency ?? null,
+      timeZone: policy.timeZone ?? null,
+      operatingHours: policy.operatingHours ?? null,
+    }
+    if (!isCompleteConsultationPolicyConfiguration(configuration) ||
+      policy.cancellationLeadMinutes === null || policy.cancellationLeadMinutes === undefined ||
+      policy.rescheduleLeadMinutes === null || policy.rescheduleLeadMinutes === undefined ||
+      policy.noShowAfterMinutes == null || policy.consultationRetentionYears == null ||
+      policy.ordinaryChatRetentionMonths == null || policy.responseTargetMinutes == null) {
+      throw new HttpError(409, 'A complete company-configured consultation policy is required before approval')
+    }
+    const enabled = await prisma.$transaction(async (tx) => {
+      const updated = await tx.consultationSchedulePolicy.update({ where: { id: req.params.policyId }, data: {
+        enabled: true, approvalReference: body.approvalReference, approvedAt: new Date(),
+      } })
+      await tx.auditLog.create({ data: { actorId: req.user!.id, action: 'consultation.policy.approve',
+        detail: `Enabled consultation policy ${String(policy.version)} with approved reference` } })
+      return updated
+    })
+    res.json({ policy: enabled, state: 'enabled_by_explicit_approval' })
+  } catch (error) { next(zodFail(error)) }
+})
+
+adminRouter.get('/messages/:threadId/clarifications', async (req, res, next) => {
+  try { res.json({ clarifications: await listPharmacistClarifications(req.user!, req.params.threadId) }) }
+  catch (error) { next(error) }
+})
+
+adminRouter.post('/clarifications/:id/answer', async (req, res, next) => {
+  try {
+    const body = z.object({ response: z.string().trim().min(1).max(1000) }).parse(req.body)
+    res.json(await answerPrescriptionClarification(req.user!, req.params.id, body.response))
+  } catch (error) { next(zodFail(error)) }
+})
 
 /** Staff/pharmacist reply into a patient MessageThread (admin Messages page). */
 adminRouter.post('/messages/:threadId', async (req, res, next) => {
@@ -850,7 +1131,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'stock.edit',
-        detail: `${existing.name}: stock ${existing.stock} → ${patch.stock}`,
+                detail: `${existing.name}: stock ${existing.stock} -> ${patch.stock}`,
         meta: { sku: existing.sku, from: existing.stock, to: patch.stock },
       })
     }
@@ -859,7 +1140,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'product.price',
-        detail: `${existing.name}: price ${oldPrice} → ${patch.price}`,
+                detail: `${existing.name}: price ${oldPrice} -> ${patch.price}`,
         meta: { sku: existing.sku, from: oldPrice, to: patch.price },
       })
     }
@@ -1939,7 +2220,7 @@ adminRouter.post('/riders', async (req, res, next) => {
     await prisma.notice
       .create({
         data: {
-          title: requireApproval ? 'Rider created — pending approval' : 'Rider created',
+          title: requireApproval ? 'Rider created â€” pending approval' : 'Rider created',
           body: requireApproval
             ? `${created.name} was added by admin and waits for approval before delivering.`
             : `${created.name} was added and approved for the assigned pharmacy.`,
@@ -2111,7 +2392,7 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     }
 
     // Same delivery-completion gates as the rider deliver path (env-driven).
-    // No undocumented admin bypass — incomplete OTP/POD must be completed first.
+    // No undocumented admin bypass â€” incomplete OTP/POD must be completed first.
     if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
       assertOtpReadyForDelivery(order)
       const evidence = await countPodEvidence(order.id, order.lastDeliveryRetryAt)
@@ -2230,7 +2511,7 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     await prisma.orderActivity.create({
       data: {
         orderId: order.id,
-        label: `Status â†’ ${body.status.replaceAll('_', ' ')}`,
+                label: `Status: ${body.status.replaceAll('_', ' ')}`,
         detail: body.cancelReason || body.refundReason || '',
         actor: req.user!.name,
       },
@@ -2268,6 +2549,23 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
         action: 'order.refund',
         detail: `Refund ${body.refundAmount} on ${order.number}`,
         meta: { reason: body.refundReason ?? '' },
+      })
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'refund',
+        title: 'Refund update',
+        body: `A refund was recorded for ${order.number}. Open the order for details.`,
+        data: { orderNumber: order.number, kind: 'refund', status: 'refunded' },
+      })
+    }
+
+    if (markCodCollected) {
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'payment',
+        title: 'Payment recorded',
+        body: `Payment for ${order.number} was recorded.`,
+        data: { orderNumber: order.number, status: 'paid', kind: 'cod_collected' },
       })
     }
 
@@ -2435,7 +2733,7 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
       userId: rider.userId,
       type: 'order',
       title: previousRiderId ? 'Order reassigned to you' : 'New delivery order',
-      body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
+      body: `${order.number} at ${order.store.name} â€” confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
         storeId: order.storeId,
@@ -2622,7 +2920,7 @@ adminRouter.get('/delivery-exceptions', async (req, res, next) => {
           storeId: row.order.storeId,
           riderId: row.order.riderId,
           reportedRiderId: parsed.reportedRiderId,
-          riderName: row.actor || row.order.rider?.name || '—',
+          riderName: row.actor || row.order.rider?.name || 'â€”',
           customerName: row.order.customer.name,
           customerPhone: row.order.customer.phone,
           addressLine: row.order.addressLine,
@@ -3138,7 +3436,7 @@ adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
       actorId: req.user!.id,
       storeId: submission.storeId,
       action: 'cod.reconcile',
-      detail: `${result.reference} · ${result.status}`,
+      detail: `${result.reference} Â· ${result.status}`,
       meta: {
         submissionId: result.id,
         discrepancy: result.discrepancy,
@@ -3490,7 +3788,7 @@ adminRouter.post('/prescriptions/:number/decision', async (req, res, next) => {
       actorId: req.user!.id,
       storeId: prescription.storeId,
       action: 'prescription.review',
-      detail: `${updated.number} â†’ ${body.status}`,
+      detail: `${updated.number} ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ ${body.status}`,
       meta: { verifiedCount: enrichedItems.length },
     })
 
@@ -3578,7 +3876,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       ) {
         throw new HttpError(
           400,
-          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or omitted',
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or omitted',
         )
       }
     }
@@ -3591,27 +3889,51 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
     }
 
     const status = body.status ?? 'draft'
+    if (status === 'active') {
+      const missing = missingPharmacyPublicationDetails({ ...body, country: body.country?.trim() || 'Pakistan' })
+      if (missing.length) {
+        throw new HttpError(400, `Complete before publishing: ${missing.join(', ')}`)
+      }
+    }
 
     const deliveryFees = [
-      {
-        type: 'standard',
-        label: 'Standard',
-        fee: body.standardDelivery ?? 3.5,
-        eta: 60,
-      },
-      {
-        type: 'express',
-        label: 'Express',
-        fee: body.expressDelivery ?? 6.5,
-        eta: 30,
-      },
+      { type: 'standard', label: 'Standard', fee: 100, eta: 30 },
+      { type: 'express', label: 'Express', fee: 150, eta: 20 },
+      { type: 'pickup', label: 'Pickup', fee: 0, eta: 20 },
+    ]
+
+    const deliveryChargeRules = [
+      ...[
+        { min: 0, max: 3, standard: 100, express: 150 },
+        { min: 3, max: 5, standard: 150, express: 200 },
+        { min: 5, max: 10, standard: 200, express: 250 },
+        { min: 10, max: 15, standard: 250, express: 300 },
+        { min: 15, max: 30.01, standard: 300, express: 350 },
+      ].flatMap((tier) => [
+        {
+          type: 'standard',
+          label: `Standard delivery (${tier.min}-${tier.max} km)`,
+          amount: tier.standard,
+          minDistanceKm: tier.min,
+          maxDistanceKm: tier.max,
+        },
+        {
+          type: 'express',
+          label: `Express delivery (${tier.min}-${tier.max} km)`,
+          amount: tier.express,
+          minDistanceKm: tier.min,
+          maxDistanceKm: tier.max,
+        },
+      ]),
       {
         type: 'pickup',
-        label: 'Pickup',
-        fee: 0,
-        eta: 20,
+        label: 'Store pickup',
+        amount: 0,
+        minDistanceKm: null,
+        maxDistanceKm: null,
       },
     ]
+
 
     const storeId = await prisma.$transaction(async (tx) => {
       const store = await tx.store.create({
@@ -3622,7 +3944,6 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
         city: body.city ?? '',
         country: body.country?.trim() || 'Pakistan',
         deliveryCities: body.deliveryCities ?? [],
-        maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? null,
         openUntil: body.openUntil,
         phone: body.phone ?? '',
         pharmacist: body.pharmacist ?? '',
@@ -3636,6 +3957,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           weeklyHours: body.weeklyHours ?? {},
           mapLat: body.mapLat,
           mapLng: body.mapLng,
+          maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? 30,
         },
       })
 
@@ -3650,16 +3972,15 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       })
 
       await tx.chargeRule.createMany({
-        data: deliveryFees.map((item) => ({
+        data: deliveryChargeRules.map((item) => ({
           storeId: store.id,
           kind: 'DELIVERY' as const,
-          label: `${item.label} delivery`.replace(
-            'Pickup delivery',
-            'Store pickup',
-          ),
+          label: item.label,
           mode: 'FIXED' as const,
-          amount: dec(item.fee),
+          amount: dec(item.amount),
           deliveryType: item.type,
+          minDistanceKm: item.minDistanceKm,
+          maxDistanceKm: item.maxDistanceKm,
           active: true,
         })),
       })
@@ -3672,7 +3993,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           available: true,
           fee: dec(item.fee),
           etaMinutes: item.eta,
-          // Empty until Admin configures served cities/areas — never imply nationwide.
+          // Empty until Admin configures served cities/areas â€” never imply nationwide.
           deliveryArea: '',
         })),
       })
@@ -3737,6 +4058,14 @@ adminRouter.delete('/pharmacies/:id', async (req, res, next) => {
       detail: `Archived ${store.code}`,
     })
 
+    await notifyCustomersWithOpenOrders({
+      storeId: store.id,
+      type: 'store',
+      title: 'Pharmacy update',
+      body: `${store.name} is no longer accepting orders. Open Hera if you have an active order with this pharmacy.`,
+      data: { kind: 'store_archived', storeId: store.id, dedupeKey: `store_archived:${store.id}` },
+    })
+
     res.status(204).end()
   } catch (error) {
     next(error)
@@ -3759,6 +4088,26 @@ adminRouter.post('/pharmacies/:id/open', async (req, res, next) => {
         ? { isOpen: true, acceptingOrders: true }
         : { isOpen: false, acceptingOrders: false },
     })
+
+    const store = await prisma.store.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, name: true },
+    })
+    if (store) {
+      await notifyCustomersWithOpenOrders({
+        storeId: store.id,
+        type: 'store',
+        title: isOpen ? 'Pharmacy reopened' : 'Pharmacy paused',
+        body: isOpen
+          ? `${store.name} is accepting orders again.`
+          : `${store.name} paused new orders. Open Hera if you have an active order with this pharmacy.`,
+        data: {
+          kind: isOpen ? 'store_opened' : 'store_paused',
+          storeId: store.id,
+          dedupeKey: `store_open:${store.id}:${isOpen ? '1' : '0'}`,
+        },
+      })
+    }
 
     res.status(204).end()
   } catch (error) {
@@ -3841,6 +4190,7 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       where: { id: req.params.id },
       select: {
         id: true,
+        status: true,
         mapLat: true,
         mapLng: true,
         city: true,
@@ -3860,6 +4210,20 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       body.mapLat !== undefined ? body.mapLat : existing.mapLat
     const resolvedLng =
       body.mapLng !== undefined ? body.mapLng : existing.mapLng
+    if (body.status === 'active' && existing.status === 'draft') {
+      const missing = missingPharmacyPublicationDetails({
+        name: body.name ?? existing.name,
+        address: body.address ?? existing.address,
+        city: body.city ?? existing.city,
+        country: body.country ?? existing.country,
+        phone: body.phone ?? existing.phone,
+        mapLat: resolvedLat,
+        mapLng: resolvedLng,
+      })
+      if (missing.length) {
+        throw new HttpError(400, `Complete before publishing: ${missing.join(', ')}`)
+      }
+    }
     if (body.mapLat !== undefined || body.mapLng !== undefined) {
       const hasLat = resolvedLat != null
       const hasLng = resolvedLng != null
@@ -3876,7 +4240,7 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       ) {
         throw new HttpError(
           400,
-          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or cleared',
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or cleared',
         )
       }
     }
@@ -4004,6 +4368,28 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         managerUserId: body.managerUserId ?? null,
       },
     })
+
+    const hoursChanged =
+      body.isOpen != null ||
+      body.acceptingOrders != null ||
+      body.status != null ||
+      body.openUntil != null
+    if (hoursChanged) {
+      const paused = updated.isOpen === false || updated.acceptingOrders === false
+      await notifyCustomersWithOpenOrders({
+        storeId: updated.id,
+        type: 'store',
+        title: paused ? 'Pharmacy hours update' : 'Pharmacy update',
+        body: paused
+          ? `${updated.name} is not accepting orders right now. Open Hera if you have an active order.`
+          : `${updated.name} updated its pharmacy hours or availability.`,
+        data: {
+          kind: 'store_update',
+          storeId: updated.id,
+          dedupeKey: `store_update:${updated.id}:${paused ? 'paused' : 'open'}`,
+        },
+      })
+    }
 
     res.status(204).end()
   } catch (error) {
@@ -4373,7 +4759,7 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 
     const currentConfig = normalizeMobileConfig(existing?.mobileConfig, existing?.currency)
     const incoming = body.config as Record<string, unknown>
-    // Currency is owned only by PUT /admin/currency — never overwrite it from Mobile App saves.
+    // Currency is owned only by PUT /admin/currency â€” never overwrite it from Mobile App saves.
     const systemCurrency = normalizeCurrencyCode(existing?.currency)
 
     const incomingTracking =
@@ -4586,7 +4972,7 @@ adminRouter.post('/care/redeem', async (req, res, next) => {
       where: { id: 'default' },
       data: { carePoints: { decrement: points }, rewardValue: Math.max(0, setting.rewardValue - 25) },
     })
-    await prisma.careEvent.create({ data: { title: 'Redeemed · refill reminder batch', dateLabel: 'Today', points: -points } })
+    await prisma.careEvent.create({ data: { title: 'Redeemed - refill reminder batch', dateLabel: 'Today', points: -points } })
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))

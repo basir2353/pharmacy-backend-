@@ -29,7 +29,7 @@ import {
 } from '../services/orders.js'
 import { findNearbyStores } from '../services/nearbyStores.js'
 import { claimPaymentForCheckout, releasePaymentClaim } from '../services/payments.js'
-import { locationFreshness } from '../services/locationFreshness.js'
+import { classifyRiderLocation } from '../services/orderTracking.js'
 import { marketplaceProgress } from '../services/marketplaceProgress.js'
 import { destinationCoordsFromAddressJson } from '../services/pickupVerify.js'
 
@@ -40,9 +40,11 @@ const itemsSchema = z
 
 const quoteSchema = z.object({
   storeId: z.string().min(1),
+  familyMemberId: z.string().min(1).optional(),
   deliveryType: z.enum(['standard', 'express', 'pickup']),
   addressId: z.string().min(1).optional(),
   promoCode: z.string().trim().max(40).optional(),
+  loyaltyRedemption: z.object({ bucket: z.enum(['points', 'cashback', 'promotional_credit']), amountMinor: z.number().int().positive().max(1_000_000_000) }).optional(),
   prescriptionNumber: z.string().trim().max(40).optional(),
   items: itemsSchema,
 })
@@ -56,6 +58,7 @@ const placeSchema = quoteSchema.extend({
 
 const checkoutSchema = z.object({
   deliveryType: z.enum(['standard', 'express', 'pickup']),
+  familyMemberId: z.string().min(1).optional(),
   paymentLabel: z.string().min(1).max(80),
   paymentStatus: z.enum(['paid', 'unpaid']).optional(),
   paymentTransactionId: z.string().min(1).optional(),
@@ -63,6 +66,7 @@ const checkoutSchema = z.object({
   idempotencyKey: z.string().trim().min(8).max(120),
   confirmSplit: z.boolean().optional(),
   promoCode: z.string().trim().max(40).optional(),
+  loyaltyRedemption: z.object({ bucket: z.enum(['points', 'cashback', 'promotional_credit']), amountMinor: z.number().int().positive().max(1_000_000_000) }).optional(),
   prescriptionNumber: z.string().trim().max(40).optional(),
   addressId: z.string().min(1).optional(),
   address: checkoutAddressInputSchema.optional(),
@@ -255,6 +259,7 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
     const result = await placeMultiStoreCheckout({
       customerId: req.user!.id,
       customerEmail: req.user!.email,
+      familyMemberId: body.familyMemberId,
       idempotencyKey: body.idempotencyKey,
       deliveryType: body.deliveryType,
       paymentLabel: body.paymentLabel,
@@ -267,6 +272,7 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
       addressJson,
       items: body.items,
       promoCode: body.promoCode,
+      loyaltyRedemption: body.loyaltyRedemption,
       prescriptionNumber: body.prescriptionNumber,
       confirmSplit: body.confirmSplit,
     })
@@ -591,10 +597,10 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
     const order = await prisma.order.findFirst({
       where: { number: req.params.number, customerId: req.user!.id },
       include: {
-        rider: { select: { lastLat: true, lastLng: true, lastLocationAt: true } },
+        rider: { select: { id: true, name: true, phone: true, vehicle: true, lastLat: true, lastLng: true, lastLocationAt: true } },
         store: { select: { id: true, name: true, mapLat: true, mapLng: true, address: true } },
         activities: {
-          orderBy: { createdAt: 'asc' },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: 40,
           select: { id: true, label: true, detail: true, createdAt: true },
         },
@@ -604,12 +610,7 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
     if (!order) throw new HttpError(404, 'Order not found')
 
     const liveRider = order.status === 'out_for_delivery' ? order.rider : null
-    const recordedAt = liveRider?.lastLocationAt ?? null
-    const freshest = locationFreshness({
-      latitude: liveRider?.lastLat,
-      longitude: liveRider?.lastLng,
-      recordedAt,
-    })
+    const freshest = classifyRiderLocation(liveRider)
     const subOrders = order.checkoutGroupId ? await prisma.order.findMany({
       where: { checkoutGroupId: order.checkoutGroupId, customerId: order.customerId },
       select: { number: true, status: true, paymentStatus: true, total: true, store: { select: { id: true, name: true } } },
@@ -637,7 +638,7 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
       createdAt: order.createdAt.toISOString(),
       deliveredAt: order.deliveredAt?.toISOString() ?? null,
       assignmentStatus: order.riderId ? 'assigned' : 'unassigned',
-      activities: order.activities.map((row) => ({
+      activities: [...order.activities].reverse().map((row) => ({
         id: row.id,
         label: row.label,
         detail: '',
@@ -653,9 +654,13 @@ customerOrderRouter.get('/:number/tracking', async (req, res, next) => {
       },
       rider: order.rider
         ? {
-            latitude: freshest.hasCoords ? liveRider?.lastLat ?? null : null,
-            longitude: freshest.hasCoords ? liveRider?.lastLng ?? null : null,
-            recordedAt: recordedAt?.toISOString() ?? null,
+            id: order.rider.id,
+            name: order.rider.name,
+            phone: order.rider.phone,
+            vehicle: order.rider.vehicle,
+            latitude: freshest.latitude,
+            longitude: freshest.longitude,
+            recordedAt: freshest.recordedAt,
             stale: freshest.stale,
             freshness: freshest.freshness,
             ageMs: freshest.ageMs,

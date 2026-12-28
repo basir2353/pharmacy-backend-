@@ -159,13 +159,27 @@ test('Gemini chat provider handles conversation history, Roman Urdu, and error s
     customerId: 'non-existent-customer',
     message: 'Hello Hera',
     providerOverride: createGeminiChatProvider('test-key', { client: rateLimitClient }),
+    catalogSearch: async () => [],
   })
   assert.equal(failResult.available, false)
   assert.equal(failResult.errorCode, 'rate_limited')
   assert.doesNotMatch(failResult.reply, /test-key|RESOURCE_EXHAUSTED/i)
 })
 
-test('chatWithAssistant uses real catalog & isolated authenticated orders', async () => {
+const disposableDatabaseUrl = process.env.HERA_DISPOSABLE_TEST_DATABASE_URL
+let safeDisposableDatabase = false
+if (disposableDatabaseUrl) {
+  try {
+    const target = new URL(disposableDatabaseUrl)
+    const databaseName = decodeURIComponent(target.pathname.slice(1)).toLowerCase()
+    safeDisposableDatabase = ['postgres:', 'postgresql:'].includes(target.protocol) &&
+      ['localhost', '127.0.0.1', '::1'].includes(target.hostname) && target.port !== '5436' &&
+      /(?:test|disposable)/.test(databaseName)
+    if (safeDisposableDatabase) process.env.DATABASE_URL = disposableDatabaseUrl
+  } catch { safeDisposableDatabase = false }
+}
+
+test('chatWithAssistant uses real catalog & isolated authenticated orders', { skip: !safeDisposableDatabase }, async () => {
   const sampleProduct = await prisma.product.findFirst({
     where: { published: true, onlineSale: true, held: false },
     select: { id: true, name: true },

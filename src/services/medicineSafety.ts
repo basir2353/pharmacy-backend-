@@ -45,6 +45,7 @@ export function resolveIngredientLabels(input: {
 
 export async function checkCustomerAllergies(input: {
   customerId: string
+  familyMemberId?: string | null
   genericName?: string | null
   activeIngredients?: string | null
   name?: string | null
@@ -52,7 +53,10 @@ export async function checkCustomerAllergies(input: {
   medicineId?: string | null
 }) {
   const allergies = await prisma.customerAllergy.findMany({
-    where: { customerId: input.customerId },
+    where: {
+      customerId: input.customerId,
+      ...(input.familyMemberId ? { familyMemberId: input.familyMemberId } : {}),
+    },
     include: { medicine: true },
   })
   const target = resolveIngredientLabels(input)
@@ -312,6 +316,7 @@ export async function getMedicineMonograph(medicineId: string) {
 
 export async function buildSafetyBundle(input: {
   customerId?: string
+  familyMemberId?: string | null
   medicineId?: string | null
   genericName?: string | null
   activeIngredients?: string | null
@@ -322,6 +327,7 @@ export async function buildSafetyBundle(input: {
   const allergy = input.customerId
     ? await checkCustomerAllergies({
         customerId: input.customerId,
+        familyMemberId: input.familyMemberId,
         medicineId: input.medicineId,
         genericName: input.genericName,
         activeIngredients: input.activeIngredients,
@@ -354,6 +360,7 @@ export async function buildSafetyBundle(input: {
     const meds = await prisma.customerMedication.findMany({
       where: {
         customerId: input.customerId,
+        ...(input.familyMemberId ? { familyMemberId: input.familyMemberId } : {}),
         active: true,
         ...(input.compareMedicationIds?.length
           ? { id: { in: input.compareMedicationIds } }

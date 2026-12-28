@@ -6,9 +6,12 @@ import multer from 'multer'
 import { z } from 'zod'
 import { checkPassword, hashPassword, signToken } from '../lib/auth.js'
 import { HttpError } from '../lib/http.js'
+import { isWithinPakistan } from '../lib/pakistanBoundary.js'
+import { normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistanAddress.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth } from '../middleware/auth.js'
 import { formatAddressLine, geocodeStructuredAddress } from '../services/geocode.js'
+import { notifyCustomer } from '../services/notifications.js'
 import {
   buildPasswordResetEmail,
   buildRegistrationVerificationEmail,
@@ -205,6 +208,14 @@ authRouter.post('/register', async (req, res, next) => {
         dateOfBirth: body.dateOfBirth ?? '',
         gender: body.gender ?? '',
         allergies: body.allergies ?? '',
+        familyMembers: {
+          create: {
+            displayName: body.name,
+            relationship: 'self',
+            gender: body.gender ?? '',
+            isSelf: true,
+          },
+        },
         role: 'CUSTOMER',
       },
     })
@@ -224,7 +235,8 @@ authRouter.post('/register', async (req, res, next) => {
       },
     }).catch(() => undefined)
 
-    // If address / city details were supplied during sign up, save a default delivery address
+    // Save a default address only when its contact and Pakistan location are verified.
+    // Incomplete optional address details do not block account registration.
     const hasAddressParts = Boolean(
       body.street?.trim() || body.subCity?.trim() || body.city?.trim() || body.country?.trim(),
     )
@@ -235,7 +247,14 @@ authRouter.post('/register', async (req, res, next) => {
       const state = body.state?.trim() || ''
       const country = body.country?.trim() || ''
       const postalCode = body.postalCode?.trim() || ''
-      const line = formatAddressLine({ street, subCity, city, state, postalCode, country })
+      const line = formatAddressLine({
+        street,
+        subCity,
+        city,
+        state,
+        postalCode,
+        country: country || 'Pakistan',
+      })
       if (line) {
         const geocoded = await geocodeStructuredAddress({
           street,
@@ -243,25 +262,40 @@ authRouter.post('/register', async (req, res, next) => {
           city,
           state,
           postalCode,
-          country,
+          country: country || 'Pakistan',
           line,
         }).catch(() => null)
-        await prisma.customerAddress.create({
-          data: {
-            customerId: user.id,
-            label: 'Home',
-            line,
-            street: street || geocoded?.street || '',
-            subCity: subCity || geocoded?.subCity || '',
-            city: city || geocoded?.city || '',
-            state: state || geocoded?.state || '',
-            country: country || geocoded?.country || '',
-            postalCode: postalCode || geocoded?.postalCode || '',
-            latitude: geocoded?.latitude ?? null,
-            longitude: geocoded?.longitude ?? null,
-            isDefault: true,
-          },
-        }).catch(() => undefined)
+        const normalizedPhone = normalizePakistanPhone(body.phone ?? '')
+        const normalizedRegion = normalizePakistanRegion(state || geocoded?.state || '')
+        const verifiedPakistanPlace = Boolean(
+          geocoded &&
+          geocoded.country.trim().toLowerCase() === 'pakistan' &&
+          isWithinPakistan(geocoded.latitude, geocoded.longitude),
+        )
+        if (
+          normalizedPhone &&
+          normalizedRegion &&
+          verifiedPakistanPlace &&
+          (!country || ['pk', 'pak', 'pakistan'].includes(country.toLowerCase()))
+        ) {
+          await prisma.customerAddress.create({
+            data: {
+              customerId: user.id,
+              label: 'Home',
+              line,
+              street: street || geocoded!.street,
+              subCity: subCity || geocoded!.subCity,
+              city: city || geocoded!.city,
+              state: normalizedRegion,
+              country: 'Pakistan',
+              postalCode: postalCode || geocoded!.postalCode,
+              phone: normalizedPhone,
+              latitude: geocoded!.latitude,
+              longitude: geocoded!.longitude,
+              isDefault: true,
+            },
+          }).catch(() => undefined)
+        }
       }
     }
 
@@ -485,6 +519,15 @@ authRouter.post('/reset-password', async (req, res, next) => {
       detail: 'Customer reset their password',
       meta: { source: 'mobile_app' },
     }).catch(() => undefined)
+    if (user.role === 'CUSTOMER') {
+      await notifyCustomer({
+        customerId: user.id,
+        type: 'security',
+        title: 'Password reset',
+        body: 'Your Hera password was reset. If this was not you, contact the pharmacy immediately.',
+        data: { kind: 'password_reset', dedupeKey: `password_reset:${user.id}` },
+      })
+    }
 
     res.json({ ok: true, message: 'Password updated. You can sign in now.' })
   } catch (error) {
@@ -526,6 +569,13 @@ authRouter.post('/change-password', requireAuth, async (req, res, next) => {
       detail: 'Customer changed their password',
       meta: { source: 'mobile_app' },
     }).catch(() => undefined)
+    await notifyCustomer({
+      customerId: user.id,
+      type: 'security',
+      title: 'Password changed',
+      body: 'Your Hera password was changed. If this was not you, reset it and contact the pharmacy.',
+      data: { kind: 'password_change', dedupeKey: `password_change:${user.id}` },
+    })
     res.json({ ok: true, message: 'Password updated.' })
   } catch (error) {
     next(
@@ -568,7 +618,18 @@ authRouter.post('/change-credentials', requireAuth, async (req, res, next) => {
       data.passwordResetToken = null
       data.passwordResetExpires = null
     }
-    if (Object.keys(data).length > 0) await prisma.user.update({ where: { id: user.id }, data })
+    if (Object.keys(data).length > 0) {
+      await prisma.user.update({ where: { id: user.id }, data })
+      if (user.role === 'CUSTOMER') {
+        await notifyCustomer({
+          customerId: user.id,
+          type: 'security',
+          title: 'Account credentials updated',
+          body: 'Your Hera sign-in details were updated. If this was not you, contact the pharmacy immediately.',
+          data: { kind: 'credentials_change', dedupeKey: `credentials_change:${user.id}` },
+        })
+      }
+    }
 
     res.json({ ok: true })
   } catch (error) {

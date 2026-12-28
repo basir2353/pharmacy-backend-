@@ -61,7 +61,10 @@ before(async () => {
       email: `safety-a-${stamp}@hera.test`,
       name: 'Safety Customer A',
       passwordHash,
-      role: 'CUSTOMER',
+      familyMembers: {
+        create: { displayName: 'Safety Customer A', relationship: 'self', isSelf: true },
+      },
+role: 'CUSTOMER',
       allergies: 'Legacy Penicillin note',
     },
   })
@@ -70,7 +73,10 @@ before(async () => {
       email: `safety-b-${stamp}@hera.test`,
       name: 'Safety Customer B',
       passwordHash,
-      role: 'CUSTOMER',
+      familyMembers: {
+        create: { displayName: 'Safety Customer B', relationship: 'self', isSelf: true },
+      },
+role: 'CUSTOMER',
     },
   })
   admin = await prisma.user.create({

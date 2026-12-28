@@ -1,30 +1,13 @@
 import fs from 'node:fs'
-import { createWorker, type Worker } from 'tesseract.js'
+import { createWorker } from 'tesseract.js'
 import { extractMedicineHintFromScan } from './medicineAlternatives.js'
+import { createSerialWorker } from './serialWorker.js'
 
-let workerPromise: Promise<Worker> | null = null
-
-async function getWorker() {
-  if (!workerPromise) {
-    workerPromise = (async () => {
-      const worker = await createWorker('eng')
-      return worker
-    })()
-  }
-  return workerPromise
-}
+const ocrWorker = createSerialWorker(() => createWorker('eng'))
 
 /** Release the shared Tesseract worker (tests / graceful shutdown). */
 export async function terminateOcrWorker() {
-  if (!workerPromise) return
-  const pending = workerPromise
-  workerPromise = null
-  try {
-    const worker = await pending
-    await worker.terminate()
-  } catch {
-    // Ignore terminate races during process exit.
-  }
+  await ocrWorker.close()
 }
 
 /** Collapse OCR noise while preserving line structure used by medicine hint parsing. */
@@ -47,8 +30,7 @@ export async function recognizeImageText(input: {
     return { text: '', medicineHint: '', confidence: null }
   }
 
-  const worker = await getWorker()
-  const result = await worker.recognize(source)
+  const result = await ocrWorker.run((worker) => worker.recognize(source))
   const text = cleanOcrText(result.data.text || '')
   const medicineHint = text ? extractMedicineHintFromScan(text) : ''
   const confidence =

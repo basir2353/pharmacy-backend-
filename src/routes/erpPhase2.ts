@@ -10,7 +10,10 @@ import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
 import { dec2, ensureDefaultAccounts, postSalesReturnCogsJournal, postSalesReturnJournal } from '../services/accounting.js'
+import { notifyCustomer } from '../services/notifications.js'
 import { assertStoreAccess, canManageOrders, resolveAuthorizedStores, writeAudit } from '../services/permissions.js'
+import { accountReturnedOrderLine, isSameSalesReturnRequest, resolveSalesReturnLines, retrySerializableTransaction, salesReturnRequestHash, type PriorReturnedLine } from '../services/orderRefundAccounting.js'
+import { minorDecimal, minorUnits } from '../services/loyaltyPolicy.js'
 
 const execFileAsync = promisify(execFile)
 const PRIVATE_BACKUP_DIR = path.resolve('private-backups')
@@ -158,11 +161,13 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
       .object({
         orderNumber: z.string().trim().min(1),
         reason: z.string().trim().min(2).max(240),
+        idempotencyKey: z.string().trim().min(8).max(120).optional(),
         restock: z.boolean().default(true),
         items: z
           .array(
             z.object({
               productId: z.string().min(1),
+              orderItemId: z.string().min(1).optional(),
               quantity: z.number().int().positive().max(999),
             }),
           )
@@ -186,47 +191,75 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
       throw new HttpError(403, 'You do not have permission to process sales returns')
     }
 
-    const priorReturns = await prisma.salesReturn.findMany({ where: { orderId: order.id } })
-    const alreadyReturned = new Map<string, number>()
-    for (const pr of priorReturns) {
-      const list = Array.isArray(pr.items) ? (pr.items as Array<{ productId?: string; quantity?: number }>) : []
-      for (const entry of list) {
-        if (entry.productId && entry.quantity) {
-          alreadyReturned.set(entry.productId, (alreadyReturned.get(entry.productId) ?? 0) + Number(entry.quantity))
+    const requestHash = salesReturnRequestHash({ orderId: order.id, actorId: req.user!.id, reason: body.reason,
+      restock: body.restock, items: body.items })
+    const idempotencyKey = `sales-return:${order.id}:${body.idempotencyKey || requestHash}`
+
+    const result = await retrySerializableTransaction(() => prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${order.id} FOR UPDATE`
+      const existing = await tx.salesReturn.findUnique({ where: { idempotencyKey } })
+      if (existing) {
+        if (!isSameSalesReturnRequest(existing.requestHash, requestHash)) throw new HttpError(409, 'Return idempotency key was already used with different details')
+        return { createdReturn: existing, refundAmount: money(existing.refundAmount), reused: true }
+      }
+      const lockedOrder = await tx.order.findUnique({ where: { id: order.id }, include: { items: true } })
+      if (!lockedOrder) throw new HttpError(404, 'Order not found')
+      if (lockedOrder.status === 'cancelled') throw new HttpError(400, 'Cancelled orders cannot have partial sales returns')
+      const priorReturns = await tx.salesReturn.findMany({ where: { orderId: order.id }, select: { items: true, lines: { select: { orderItemId: true, quantity: true } } } })
+      const historicalLines: PriorReturnedLine[] = []
+      for (const prior of priorReturns) {
+        if (prior.lines.length) {
+          for (const line of prior.lines) historicalLines.push({ orderItemId: line.orderItemId, quantity: line.quantity })
+          continue
+        }
+        const priorItems = Array.isArray(prior.items) ? prior.items as Array<{ productId?: unknown; orderItemId?: unknown; quantity?: unknown }> : []
+        for (const item of priorItems) {
+          if (typeof item.productId === 'string' && typeof item.quantity === 'number' && Number.isSafeInteger(item.quantity) && item.quantity > 0) {
+            historicalLines.push({ productId: item.productId,
+              ...(typeof item.orderItemId === 'string' ? { orderItemId: item.orderItemId } : {}), quantity: item.quantity })
+          }
         }
       }
-    }
-
-    const returnLines = body.items.map((reqItem) => {
-      const orderItem = order.items.find((oi) => oi.productId === reqItem.productId)
-      if (!orderItem || !orderItem.productId) {
-        throw new HttpError(400, 'Returned item does not match an item in this order')
-      }
-      const prevQty = alreadyReturned.get(orderItem.productId) ?? 0
-      const maxReturnable = orderItem.quantity - prevQty
-      if (reqItem.quantity > maxReturnable) {
-        throw new HttpError(
-          409,
-          `Only ${Math.max(0, maxReturnable)} unit(s) of ${orderItem.name} remain returnable`,
-        )
-      }
-      const unitPrice = money(orderItem.unitPrice)
-      const unitCost = orderItem.unitCost != null ? Math.max(0, money(orderItem.unitCost)) : 0
-      return {
-        productId: orderItem.productId,
-        name: orderItem.name,
-        sku: orderItem.sku,
-        quantity: reqItem.quantity,
-        unitPrice,
-        unitCost,
-        lineTotal: Math.round(unitPrice * reqItem.quantity * 100) / 100,
-        lineCost: Math.round(unitCost * reqItem.quantity * 100) / 100,
-      }
-    })
-
-    const refundAmount = Math.round(returnLines.reduce((s, l) => s + l.lineTotal, 0) * 100) / 100
-
-    const created = await prisma.$transaction(async (tx) => {
+      const resolvedLines = resolveSalesReturnLines(lockedOrder.items.map((item) => ({ id: item.id, productId: item.productId, quantity: item.quantity })), body.items, historicalLines)
+      const returnLines = resolvedLines.map(({ orderItemId, quantity, previouslyReturnedQuantity }) => {
+        const orderItem = lockedOrder.items.find((item) => item.id === orderItemId)!
+        if (!orderItem.productId) throw new HttpError(400, 'Returned item does not match an item in this order')
+        const unitPrice = money(orderItem.unitPrice)
+        const unitCost = orderItem.unitCost != null ? Math.max(0, money(orderItem.unitCost)) : 0
+        let accounting: ReturnType<typeof accountReturnedOrderLine> | null = null
+        if (orderItem.allocatedOrderDiscount != null && orderItem.eligibleMerchandise != null) {
+          const unitPriceMinor = minorUnits(orderItem.unitPrice.toFixed(2))
+          const savedGrossMinor = minorUnits(orderItem.lineTotal.toFixed(2))
+          const savedDiscountMinor = minorUnits(orderItem.allocatedOrderDiscount.toFixed(2))
+          const savedEligibleMinor = minorUnits(orderItem.eligibleMerchandise.toFixed(2))
+          if (unitPriceMinor * BigInt(orderItem.quantity) !== savedGrossMinor || savedGrossMinor - savedDiscountMinor !== savedEligibleMinor) {
+            throw new HttpError(409, 'Order line refund snapshot is inconsistent; manual review is required')
+          }
+          accounting = accountReturnedOrderLine({ totalQuantity: orderItem.quantity, unitPriceMinor, allocatedOrderDiscountMinor: savedDiscountMinor,
+            previouslyReturnedQuantity, returnQuantity: quantity })
+        }
+        return {
+          orderItemId: orderItem.id,
+          productId: orderItem.productId,
+          name: orderItem.name,
+          sku: orderItem.sku,
+          quantity,
+          unitPrice,
+          unitCost,
+          lineTotal: accounting ? Number(minorDecimal(accounting.grossMerchandiseMinor)) : Math.round(unitPrice * quantity * 100) / 100,
+          lineCost: Math.round(unitCost * quantity * 100) / 100,
+          allocatedOrderDiscount: accounting ? Number(minorDecimal(accounting.allocatedDiscountMinor)) : null,
+          eligibleMerchandise: accounting ? Number(minorDecimal(accounting.eligibleMerchandiseMinor)) : null,
+        }
+      })
+      const refundAmount = Math.round(returnLines.reduce((s, l) => s + l.lineTotal, 0) * 100) / 100
+      const hasCompleteSnapshots = returnLines.every((line) => line.eligibleMerchandise != null && line.allocatedOrderDiscount != null)
+      const eligibleMerchandiseAmount = hasCompleteSnapshots
+        ? Math.round(returnLines.reduce((sum, line) => sum + line.eligibleMerchandise!, 0) * 100) / 100
+        : null
+      const allocatedOrderDiscount = hasCompleteSnapshots
+        ? Math.round(returnLines.reduce((sum, line) => sum + line.allocatedOrderDiscount!, 0) * 100) / 100
+        : null
       let totalReturnCost = 0
       if (body.restock) {
         for (const line of returnLines) {
@@ -262,30 +295,37 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
       const count = await tx.salesReturn.count()
       const returnNumber = `RET-${1000 + count + 1}`
 
-      const orderTaxRate = order.taxRate ? money(order.taxRate) : 0
+      const orderTaxRate = lockedOrder.taxRate ? money(lockedOrder.taxRate) : 0
       const returnTaxAmount =
         orderTaxRate > 0 ? Math.round((refundAmount - refundAmount / (1 + orderTaxRate / 100)) * 100) / 100 : 0
 
       const createdReturn = await tx.salesReturn.create({
         data: {
           returnNumber,
-          orderId: order.id,
-          orderNumber: order.number,
-          storeId: order.storeId,
-          customerId: order.customerId,
+          orderId: lockedOrder.id,
+          orderNumber: lockedOrder.number,
+          storeId: lockedOrder.storeId,
+          customerId: lockedOrder.customerId,
           processedById: req.user!.id,
           reason: body.reason,
           refundAmount: dec(refundAmount),
+          idempotencyKey,
+          requestHash,
+          allocatedOrderDiscount: allocatedOrderDiscount == null ? null : dec(allocatedOrderDiscount),
+          eligibleMerchandiseAmount: eligibleMerchandiseAmount == null ? null : dec(eligibleMerchandiseAmount),
           taxRate: orderTaxRate > 0 ? dec2(orderTaxRate) : null,
           taxAmount: returnTaxAmount > 0 ? dec2(returnTaxAmount) : null,
           restocked: body.restock,
           items: returnLines,
+          ...(hasCompleteSnapshots ? { lines: { create: returnLines.map((line) => ({ orderItemId: line.orderItemId,
+            quantity: line.quantity, grossMerchandise: dec(line.lineTotal),
+            allocatedOrderDiscount: dec(line.allocatedOrderDiscount!), eligibleMerchandise: dec(line.eligibleMerchandise!) })) } } : {}),
         },
       })
 
       // If this was a Credit / Khata order, post a return_credit entry reducing the customer balance.
       const creditSaleEntry = await tx.creditLedgerEntry.findFirst({
-        where: { orderId: order.id, entryType: 'credit_sale' },
+        where: { orderId: lockedOrder.id, entryType: 'credit_sale' },
         select: { accountId: true },
       })
       if (creditSaleEntry) {
@@ -299,13 +339,13 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
           await tx.creditLedgerEntry.create({
             data: {
               accountId: account.id,
-              storeId: order.storeId,
+              storeId: lockedOrder.storeId,
               entryType: 'return_credit',
               debit: dec(0),
               credit: creditApplied,
               balanceAfter: nextBalance,
-              orderId: order.id,
-              orderNumber: order.number,
+              orderId: lockedOrder.id,
+              orderNumber: lockedOrder.number,
               salesReturnId: createdReturn.id,
               reference: returnNumber,
               notes: `Sales return ${returnNumber}: ${body.reason}`,
@@ -321,10 +361,10 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
       }
 
       await postSalesReturnJournal(tx, {
-        storeId: order.storeId,
+        storeId: lockedOrder.storeId,
         returnId: createdReturn.id,
         returnNumber: createdReturn.returnNumber,
-        orderNumber: order.number,
+        orderNumber: lockedOrder.number,
         refundAmount: dec(refundAmount),
         taxAmount: returnTaxAmount > 0 ? dec2(returnTaxAmount) : undefined,
         creditedToKhata: Boolean(creditSaleEntry),
@@ -342,25 +382,39 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
         })
       }
 
-      return createdReturn
-    })
+      return { createdReturn, refundAmount, reused: false }
+    }, { isolationLevel: 'Serializable' }))
 
-    await writeAudit({
+    if (!result.reused) await writeAudit({
       actorId: req.user!.id,
       storeId: order.storeId,
       action: 'order.sales_return',
-      detail: `Processed ${created.returnNumber} for ${order.number} (${refundAmount.toFixed(2)})`,
-      meta: { returnNumber: created.returnNumber, orderNumber: order.number, refundAmount, restocked: body.restock },
+      detail: `Processed ${result.createdReturn.returnNumber} for ${order.number} (${result.refundAmount.toFixed(2)})`,
+      meta: { returnNumber: result.createdReturn.returnNumber, orderNumber: order.number, refundAmount: result.refundAmount, restocked: body.restock },
     }).catch(() => undefined)
 
-    res.status(201).json({
+    if (!result.reused) await notifyCustomer({
+      customerId: order.customerId,
+      type: 'refund',
+      title: 'Refund update',
+      body: `A return was processed for ${order.number}. Open the order for details.`,
+      data: {
+        orderNumber: order.number,
+        returnNumber: result.createdReturn.returnNumber,
+        kind: 'sales_return',
+      },
+    })
+
+    res.status(result.reused ? 200 : 201).json({
       item: {
-        ...created,
-        refundAmount: money(created.refundAmount),
+        ...result.createdReturn,
+        refundAmount: money(result.createdReturn.refundAmount),
       },
     })
   } catch (error) {
-    next(zodError(error))
+    next(error instanceof Error && error.name === 'SalesReturnAccountingError'
+      ? new HttpError((error as Error & { status: 400 | 409 }).status, error.message)
+      : zodError(error))
   }
 })
 

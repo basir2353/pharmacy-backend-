@@ -21,6 +21,9 @@ import { listAvailableNetworkRiders, lockAvailableRider, riderOrderCapacity } fr
 import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from './currency.js'
 import { destinationCoordsFromAddressJson } from './pickupVerify.js'
+import { financialCheckoutBlocker, promoDiscountFitsMerchandise } from './loyaltyCheckoutRules.js'
+import { activeLoyaltyAllowsPromotionStacking } from './loyaltyPolicy.js'
+import { allocateOrderDiscount } from './orderRefundAccounting.js'
 import {
   validateAddressTextVsGps,
   validateStoreMetroMatchesDeliveryPin,
@@ -74,10 +77,12 @@ function matchesVerified(productName: string, sku: string, items: VerifiedItem[]
 
 export async function quoteOrder(input: {
   storeId: string
+  familyMemberId?: string
   addressId?: string
   deliveryType: DeliveryType
   items: { productId: string; quantity: number }[]
   promoCode?: string
+  loyaltyRedemption?: RedemptionRequest
   prescriptionNumber?: string
   customerId?: string
   enforceRx?: boolean
@@ -293,8 +298,24 @@ export async function quoteOrder(input: {
       where: { code: input.promoCode.trim().toUpperCase(), active: true },
     })
     if (!promo) throw new HttpError(400, 'Promo code is not valid')
+    if (!promoDiscountFitsMerchandise(
+      minorUnits(promo.discount.toFixed(2)),
+      minorUnits(charges.productSubtotal.toFixed(2)),
+    )) {
+      throw new HttpError(400, 'Promotion discount cannot exceed eligible merchandise')
+    }
     discount = money(promo.discount)
     promoLabel = promo.code
+  }
+  let loyaltyDiscount = 0
+  if (input.loyaltyRedemption) {
+    const blocker = financialCheckoutBlocker({ split: false, hasPromotion: Boolean(input.promoCode?.trim()), hasLoyaltyRedemption: true,
+      allowPromotionStacking: await activeLoyaltyAllowsPromotionStacking() })
+    if (!input.customerId || blocker) throw new HttpError(400, blocker || 'Sign in to redeem loyalty')
+    const basis = minorUnits(charges.productSubtotal.toFixed(2))
+    const loyalty = await quoteLoyaltyRedemption(input.customerId, input.loyaltyRedemption, basis)
+    loyaltyDiscount = Number(minorDecimal(loyalty.discount))
+    discount += loyaltyDiscount
   }
   const total = Math.max(0, Math.round((charges.total - discount) * 100) / 100)
   return {
@@ -302,13 +323,14 @@ export async function quoteOrder(input: {
     store,
     deliveryDistanceKm,
     resolvedAddressLine,
-    charges: { ...charges, discount, total, promoCode: promoLabel || null },
+    charges: { ...charges, discount, loyaltyDiscount, total, promoCode: promoLabel || null },
   }
 }
 
 export async function placeOrder(input: {
   customerId: string
   customerEmail?: string
+  familyMemberId?: string
   storeId: string
   addressId?: string
   deliveryType: DeliveryType
@@ -322,6 +344,7 @@ export async function placeOrder(input: {
   checkoutGroupId?: string
   items: { productId: string; quantity: number }[]
   promoCode?: string
+  loyaltyRedemption?: RedemptionRequest
   prescriptionNumber?: string
   channel?: string
 }, options?: { tx: Prisma.TransactionClient; afterCommit: Array<() => Promise<void>>; assignedRider?: Awaited<ReturnType<typeof findAssignedRiderForStore>> }) {
@@ -338,7 +361,17 @@ export async function placeOrder(input: {
     throw new HttpError(401, 'Sign in again to place this order')
   }
   input.customerId = customer.id
+  if (input.familyMemberId) {
+    const member = await prisma.familyMember.findFirst({
+      where: { id: input.familyMemberId, ownerId: customer.id, isActive: true },
+      select: { id: true },
+    })
+    if (!member) throw new HttpError(403, 'Select an active family profile owned by your account')
+  }
   const quoted = await quoteOrder({ ...input, enforceRx: true })
+  if (input.loyaltyRedemption && (!isCodPaymentLabel(input.paymentLabel) || input.paymentTransactionId)) {
+    throw new HttpError(400, 'Loyalty redemption currently requires cash on delivery')
+  }
   const isCardLabel = /debit card|credit card/i.test(input.paymentLabel)
   if (isCardLabel && !input.paymentTransactionId) {
     throw new HttpError(
@@ -400,6 +433,10 @@ export async function placeOrder(input: {
     }
     const isCod = isCodPaymentLabel(input.paymentLabel)
     const orderTotal = dec(quoted.charges.total)
+    const itemDiscountAllocations = allocateOrderDiscount(
+      quoted.lines.map((line, index) => ({ key: String(index), grossMinor: minorUnits(line.lineTotal.toFixed(2)) })),
+      minorUnits(quoted.charges.discount.toFixed(2)),
+    )
     const destAtCheckout = destinationCoordsFromAddressJson(input.addressJson)
     const deliveryDistanceKmPersisted =
       destAtCheckout.latitude != null && destAtCheckout.longitude != null
@@ -414,6 +451,7 @@ export async function placeOrder(input: {
       data: {
         number,
         customerId: input.customerId,
+        familyMemberId: input.familyMemberId,
         storeId: input.storeId,
         checkoutGroupId: input.checkoutGroupId,
         paymentTransactionId: input.paymentTransactionId,
@@ -440,13 +478,15 @@ export async function placeOrder(input: {
         discount: dec(quoted.charges.discount),
         total: orderTotal,
         items: {
-          create: quoted.lines.map((line) => ({
+          create: quoted.lines.map((line, index) => ({
             productId: line.product.id,
             name: line.product.name,
             sku: line.product.sku,
             unitPrice: dec(line.unitPrice),
             quantity: line.quantity,
             lineTotal: dec(line.lineTotal),
+            allocatedOrderDiscount: dec(Number(minorDecimal(itemDiscountAllocations[index]!.allocatedDiscountMinor))),
+            eligibleMerchandise: dec(Number(minorDecimal(itemDiscountAllocations[index]!.eligibleMerchandiseMinor))),
           })),
         },
         charges: {
@@ -485,6 +525,12 @@ export async function placeOrder(input: {
       },
       include: { items: true, charges: true, store: true, rider: true, activities: true, customer: true },
     })
+
+    if (input.loyaltyRedemption) {
+      await postLoyaltyRedemption(tx, { customerId: input.customerId, orderId: created.id, request: input.loyaltyRedemption,
+        merchandise: minorUnits(quoted.charges.productSubtotal.toFixed(2)),
+        expectedDiscount: minorUnits(quoted.charges.loyaltyDiscount.toFixed(2)) })
+    }
 
     const itemSummary = created.items.map((item) => `${item.name}×${item.quantity}`).join(', ')
     const customerLabel = created.customer?.name || 'Customer'
@@ -1152,6 +1198,7 @@ export async function planCheckoutSplit(input: {
 export async function placeMultiStoreCheckout(input: {
   customerId: string
   customerEmail?: string
+  familyMemberId?: string
   idempotencyKey: string
   deliveryType: DeliveryType
   paymentLabel: string
@@ -1164,6 +1211,7 @@ export async function placeMultiStoreCheckout(input: {
   addressJson?: Prisma.InputJsonValue
   items: { productId: string; quantity: number }[]
   promoCode?: string
+  loyaltyRedemption?: RedemptionRequest
   prescriptionNumber?: string
   confirmSplit?: boolean
 }) {
@@ -1197,6 +1245,14 @@ export async function placeMultiStoreCheckout(input: {
       ? undefined
       : await resolveCustomerAddressId(input.customerId, input.addressId)
 
+  if (input.familyMemberId) {
+    const member = await prisma.familyMember.findFirst({
+      where: { id: input.familyMemberId, ownerId: input.customerId, isActive: true },
+      select: { id: true },
+    })
+    if (!member) throw new HttpError(403, 'Select an active family profile owned by your account')
+  }
+
   const plan = await planCheckoutSplit({
     customerId: input.customerId,
     deliveryType: input.deliveryType,
@@ -1205,6 +1261,9 @@ export async function placeMultiStoreCheckout(input: {
     prescriptionNumber: input.prescriptionNumber,
     addressId,
   })
+  const financialBlocker = financialCheckoutBlocker({ split: plan.split, hasPromotion: Boolean(input.promoCode?.trim()),
+    hasLoyaltyRedemption: Boolean(input.loyaltyRedemption), allowPromotionStacking: await activeLoyaltyAllowsPromotionStacking() })
+  if (financialBlocker) throw new HttpError(400, financialBlocker)
   if (plan.split && !input.confirmSplit) {
     throw new HttpError(409, plan.message || 'Confirm the multi-store split before placing orders', 'CONFIRM_SPLIT')
   }
@@ -1240,6 +1299,7 @@ export async function placeMultiStoreCheckout(input: {
       const group = await tx.checkoutGroup.create({
         data: {
           customerId: input.customerId,
+        familyMemberId: input.familyMemberId,
           idempotencyKey: input.idempotencyKey,
           deliveryType: input.deliveryType,
           paymentLabel,
@@ -1270,6 +1330,7 @@ export async function placeMultiStoreCheckout(input: {
         orders.push(await placeOrder({
           customerId: input.customerId,
           customerEmail: input.customerEmail,
+          familyMemberId: input.familyMemberId,
           storeId: storePlan.storeId,
           addressId,
           deliveryType: input.deliveryType,
@@ -1283,6 +1344,7 @@ export async function placeMultiStoreCheckout(input: {
           checkoutGroupId: group.id,
           items: storePlan.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
           promoCode: input.promoCode,
+          loyaltyRedemption: input.loyaltyRedemption,
           prescriptionNumber: input.prescriptionNumber,
         }, { tx, afterCommit, assignedRider }))
       }
@@ -1317,3 +1379,5 @@ export async function placeMultiStoreCheckout(input: {
 
 export type Tx = Prisma.TransactionClient
 
+import { postLoyaltyRedemption, quoteLoyaltyRedemption, type RedemptionRequest } from './loyaltyRedemption.js'
+import { minorDecimal, minorUnits } from './loyaltyPolicy.js'

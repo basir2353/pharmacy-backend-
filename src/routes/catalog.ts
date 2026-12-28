@@ -18,9 +18,12 @@ import {
 import { filterStoresAvailableToCustomer } from '../services/availableStores.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { money } from '../services/money.js'
+import { notifyScanSafetyAlert } from '../services/notifications.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { sellableStock } from '../services/inventory.js'
 import { findMedicineAlternatives } from '../services/medicineAlternatives.js'
+import { getApprovedComparisonListings } from '../services/medicineComparisonApprovals.js'
+import { matchesReviewedListing, sameCatalogListingVariant } from '../services/medicineEquivalenceRules.js'
 import { lookupProductByCode } from '../services/masterData.js'
 import { recognizeImageText } from '../services/scanOcr.js'
 import { scanAnalyzeRateLimit } from '../services/scanRateLimit.js'
@@ -46,7 +49,6 @@ const scanImageUpload = multer({
     return cb(null, true)
   },
 })
-
 catalogRouter.get('/mobile-config', async (_req, res, next) => {
   try {
     const setting = await prisma.setting.findUnique({
@@ -190,7 +192,6 @@ async function requireShopableCatalogStore(storeId: string) {
   const eligibility = getStoreOrderEligibility(store)
   return { store, eligibility }
 }
-
 catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
   try {
     const addressId = String(req.query.addressId ?? '').trim() || undefined
@@ -218,7 +219,7 @@ catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
       orderBy: { name: 'asc' },
     })
 
-    // Staff/admin browse all. Guests/customers never see foreign demo locations.
+// Staff/admin browse all. Customer and guest listings exclude foreign demo locations.
     const isStaff = Boolean(req.user && req.user.role !== 'CUSTOMER')
     let stores = isStaff
       ? storesRaw
@@ -331,6 +332,75 @@ catalogRouter.get('/stores/:id', optionalAuth, async (req, res, next) => {
   }
 })
 
+catalogRouter.get('/companies', async (req, res, next) => {
+  try {
+    const storeId = String(req.query.storeId ?? '').trim()
+    const brands = await prisma.product.findMany({
+      where: {
+        held: false,
+        onlineSale: true,
+        published: true,
+        ...(storeId ? { storeId } : {}),
+      },
+      select: { brand: true },
+      distinct: ['brand'],
+      orderBy: { brand: 'asc' },
+    })
+
+    const items = brands
+      .map((row) => row.brand.trim())
+      .filter(Boolean)
+      .map((name) => ({ id: name, name }))
+
+    res.json({ items, companies: items.map((item) => item.name) })
+  } catch (error) {
+    next(error)
+  }
+})
+
+catalogRouter.get('/lookup', async (req, res, next) => {
+  try {
+    const code = String(req.query.code ?? '').trim()
+    const storeId = String(req.query.storeId ?? '').trim()
+    if (!code) throw new HttpError(400, 'Enter a product code')
+
+    const product = await prisma.product.findFirst({
+      where: {
+        held: false,
+        onlineSale: true,
+        published: true,
+        ...(storeId ? { storeId } : {}),
+        OR: [
+          { id: code },
+          { sku: { equals: code, mode: 'insensitive' } },
+          { batch: { equals: code, mode: 'insensitive' } },
+          { name: { equals: code, mode: 'insensitive' } },
+        ],
+      },
+      include: { store: true },
+    })
+
+    if (!product) throw new HttpError(404, 'No product matched that code')
+
+    const availableStock = await sellableStock(product.id)
+    const mappedProduct = mapCatalogProduct({
+      ...product,
+      stock: availableStock,
+    })
+
+    res.json({
+      product: {
+        ...mappedProduct,
+        stock: availableStock,
+        inStock: availableStock > 0,
+        outOfStock: availableStock <= 0,
+      },
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
 catalogRouter.get('/categories', async (req, res, next) => {
   try {
     const storeId = String(req.query.storeId ?? '').trim()
@@ -428,6 +498,11 @@ catalogRouter.get('/lookup', optionalAuth, async (req, res, next) => {
         storeId,
         customerId: req.user.id,
       })
+      await notifyScanSafetyAlert({
+        customerId: req.user.id,
+        safety: 'safety' in resolved ? resolved.safety : undefined,
+        scanKey: `barcode:${code}`,
+      })
       if (resolved.matchStatus === 'exact' && resolved.exactMatch) {
         return res.json({
           product: resolved.exactMatch,
@@ -497,6 +572,11 @@ catalogRouter.post('/scan/barcode', optionalAuth, scanAnalyzeRateLimit({ max: 60
       code: body.code,
       storeId: body.storeId,
       customerId,
+    })
+    await notifyScanSafetyAlert({
+      customerId,
+      safety: 'safety' in resolved ? resolved.safety : undefined,
+      scanKey: `barcode:${body.code}`,
     })
     res.json(resolved)
   } catch (error) {
@@ -759,7 +839,7 @@ catalogRouter.get('/products/:id/alternatives', async (req, res, next) => {
     const storeId = String(req.query.storeId ?? '').trim() || undefined
     const preferExact = String(req.query.exact ?? '') === '1'
     const result = await findMedicineAlternatives({
-      productId: req.params.id,
+      productId: routeParam(req.params.id, 'product id'),
       storeId,
       preferExact,
     })
@@ -811,6 +891,11 @@ catalogRouter.post(
         query: body.query,
         storeId: body.storeId,
         customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+      })
+      await notifyScanSafetyAlert({
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        safety: resolved.safety,
+        scanKey: `identify:${body.productId || body.query || body.scannedText || 'scan'}`.slice(0, 80),
       })
       res.json(resolved)
     } catch (error) {
@@ -901,6 +986,11 @@ catalogRouter.post('/scan/analyze', optionalAuth, scanAnalyzeRateLimit(), (req, 
         imageBuffer: req.file.buffer,
         aiResult: visionResult,
       })
+      await notifyScanSafetyAlert({
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        safety: resolved.safety,
+        scanKey: `image:${resolved.pendingMedicine?.id || resolved.exactMatch?.id || 'scan'}`,
+      })
       if (resolved.pendingMedicine?.id) {
         const ext = req.file.mimetype === 'image/png' ? 'png' : 'jpg'
         const filename = `${resolved.pendingMedicine.id}-${randomUUID().slice(0, 8)}.${ext}`
@@ -925,11 +1015,19 @@ catalogRouter.post('/scan/analyze', optionalAuth, scanAnalyzeRateLimit(), (req, 
     }
   })
 })
+catalogRouter.get('/products/:id/approved-alternatives', async (req, res, next) => {
+  try {
+    res.json(await getApprovedComparisonListings(routeParam(req.params.id, 'product id')))
+  } catch (error) {
+    next(error)
+  }
+})
 
 catalogRouter.get('/products/:id/availability', async (req, res, next) => {
   try {
     const product = await prisma.product.findUnique({
       where: { id: req.params.id },
+      include: { medicine: true },
     })
 
     if (!product) {
@@ -938,7 +1036,7 @@ catalogRouter.get('/products/:id/availability', async (req, res, next) => {
 
     const rows = await prisma.product.findMany({
       where: {
-        sku: product.sku,
+        ...(product.medicineId ? { medicineId: product.medicineId } : { sku: product.sku }),
         held: false,
         onlineSale: true,
         published: true,
@@ -948,13 +1046,14 @@ catalogRouter.get('/products/:id/availability', async (req, res, next) => {
           acceptingOrders: true,
         },
       },
-      include: { store: true },
+      include: { store: true, medicine: true },
       orderBy: { price: 'asc' },
     })
 
     const stores = (
       await Promise.all(
         rows.map(async (row) => {
+          if (!sameCatalogListingVariant(product, row)) return null
           if (!isCustomerListableStore(row.store)) return null
           const eligibility = getStoreOrderEligibility(row.store)
           if (!eligibility.eligible) return null
@@ -981,6 +1080,12 @@ catalogRouter.get('/products/:id/availability', async (req, res, next) => {
 
     res.json({
       sku: product.sku,
+      medicine: {
+        productId: product.id, name: product.name, brand: product.brand, genericName: product.genericName,
+        strength: product.strength, unitLabel: product.unitLabel,
+        dosageForm: product.medicine && matchesReviewedListing(product, product.medicine)
+          ? product.medicine.dosageForm || null : null,
+      },
       stores,
     })
   } catch (error) {
@@ -995,8 +1100,15 @@ catalogRouter.post(
   async (req, res, next) => {
 
   try {
+    const productId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id
+
+    if (!productId) {
+      throw new HttpError(400, 'Product ID is required')
+    }
     const product = await prisma.product.findUnique({
-      where: { id: routeParam(req.params.id, 'product id') },
+      where: { id: productId },
       include: { store: true },
     })
 
@@ -1058,8 +1170,15 @@ catalogRouter.delete(
   requireRole('CUSTOMER', 'ADMIN', 'STAFF'),
   async (req, res, next) => {
   try {
+    const productId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id
+
+    if (!productId) {
+      throw new HttpError(400, 'Product ID is required')
+    }
     const product = await prisma.product.findUnique({
-      where: { id: routeParam(req.params.id, 'product id') },
+      where: { id: productId },
     })
 
     if (!product) {

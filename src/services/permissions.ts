@@ -55,6 +55,28 @@ export function assertSuperAdmin(user: AuthUser, message = 'Super Admin access i
   }
 }
 
+/** Alternative approval is reserved for assigned, verified pharmacists. Super Admin cannot record that decision. */
+export async function assertAuthorizedAlternativePharmacist(userId: string, role: string) {
+  if (role !== 'STAFF') {
+    throw new HttpError(403, 'A verified assigned pharmacist must record the clinical decision')
+  }
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      role: true,
+      assignments: { select: { deskRole: true, canVerifyMedicines: true, store: { select: { status: true } } } },
+      pharmacistVerification: { select: { suspended: true, registrationExpiresAt: true, verifiedAt: true } },
+    },
+  })
+  const assigned = user?.role === 'STAFF' && user.assignments.some((assignment) =>
+    assignment.store.status !== 'archived' && assignment.deskRole === 'PHARMACIST' && assignment.canVerifyMedicines)
+  const verified = user?.pharmacistVerification && !user.pharmacistVerification.suspended &&
+    user.pharmacistVerification.verifiedAt <= new Date() && user.pharmacistVerification.registrationExpiresAt > new Date()
+  if (!assigned || !verified) {
+    throw new HttpError(403, 'A verified assigned pharmacist must record the clinical decision')
+  }
+}
+
 export async function resolveAuthorizedStores(
   user: AuthUser,
   requestedStoreId?: string | null,

@@ -136,14 +136,20 @@ export function createGeminiChatProvider(
   }
 }
 
-function createOpenAiProvider(apiKey: string): AiProvider {
+export function createOpenAiProvider(apiKey: string, options?: {
+  fetcher?: typeof fetch
+  timeoutMs?: number
+}): AiProvider {
   const model = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim() || 'gpt-4o-mini'
+  const configuredTimeout = Number(process.env.OPENAI_TIMEOUT_MS ?? 30000)
+  const timeoutMs = options?.timeoutMs ?? (Number.isFinite(configuredTimeout) && configuredTimeout >= 2000 ? configuredTimeout : 30000)
   return {
     id: 'openai',
     model,
     async complete({ system, user, history = [] }) {
-      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      const response = await (options?.fetcher ?? fetch)('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
@@ -163,7 +169,7 @@ function createOpenAiProvider(apiKey: string): AiProvider {
         }),
       })
       if (!response.ok) {
-        throw new Error(`openai_http_${response.status}`)
+        throw Object.assign(new Error(`openai_http_${response.status}`), { status: response.status })
       }
       const data = (await response.json()) as {
         choices?: { message?: { content?: string | null } }[]
@@ -289,7 +295,7 @@ Strict Rules:
 4. Verification clarity: Never claim AI has verified a medicine. Clearly distinguish general AI info from pharmacist-verified catalog/prescription records.
 5. Keep replies concise, warm, and easy to read on mobile.`
 
-type CatalogProduct = NonNullable<AiChatResult['products']>[number]
+export type CatalogProduct = NonNullable<AiChatResult['products']>[number]
 
 const SEARCH_STOP_WORDS = new Set([
   'do', 'you', 'have', 'is', 'are', 'the', 'a', 'an', 'in', 'at', 'on', 'for', 'of', 'to', 'me',
@@ -427,6 +433,8 @@ export async function chatWithAssistant(input: {
   storeId?: string
   history?: AiChatHistoryTurn[]
   providerOverride?: AiProvider | null
+  /** Optional catalog source for deterministic tests; production uses the database-backed catalog. */
+  catalogSearch?: (message: string, storeId?: string) => Promise<CatalogProduct[]>
 }): Promise<AiChatResult> {
   const message = input.message.trim()
   if (!message) {
@@ -446,7 +454,7 @@ export async function chatWithAssistant(input: {
     /\b(order|orders|track|delivery|pickup|receipt|status|kahan|pohancha)\b|آرڈر/i.test(message)
 
   const [products, orderInfo, store] = await Promise.all([
-    findCatalogMatches(message, input.storeId),
+    (input.catalogSearch ?? findCatalogMatches)(message, input.storeId),
     wantsOrders ? summarizeOrders(input.customerId) : Promise.resolve(null),
     input.storeId
       ? prisma.store.findUnique({
