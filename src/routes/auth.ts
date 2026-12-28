@@ -9,6 +9,8 @@ import { HttpError } from '../lib/http.js'
 import { isWithinPakistan } from '../lib/pakistanBoundary.js'
 import { normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistanAddress.js'
 import { prisma } from '../lib/prisma.js'
+import { sendEmail } from '../services/email.js'
+import { sendMail, smtpConfigured } from '../services/mail.js'
 import { requireAuth } from '../middleware/auth.js'
 import { formatAddressLine, geocodeStructuredAddress } from '../services/geocode.js'
 import { notifyCustomer } from '../services/notifications.js'
@@ -323,12 +325,13 @@ authRouter.post('/forgot-password', async (req, res, next) => {
     limit(`forgot:${email}`)
     const message = 'If an account exists for that email, a one-time reset code has been sent.'
     const user = await prisma.user.findUnique({ where: { email } })
-    if (!user || user.role !== 'CUSTOMER') {
+    if (!user || (user.role !== 'CUSTOMER' && user.role !== 'RIDER')) {
       res.json({ ok: true, message })
       return
     }
 
-    const code = String(crypto.randomInt(100000, 999999))
+    const testCode = process.env.NODE_ENV !== 'production' && user.role === 'RIDER' ? process.env.PASSWORD_RESET_TEST_CODE : undefined
+    const code = testCode || String(crypto.randomInt(100000, 999999))
     const passwordResetToken = await hashPassword(code)
     const passwordResetExpires = new Date(Date.now() + 15 * 60 * 1000)
     await prisma.user.update({
@@ -336,8 +339,15 @@ authRouter.post('/forgot-password', async (req, res, next) => {
       data: { passwordResetToken, passwordResetExpires },
     })
 
-    // No SMTP wired for password reset yet — log server-side only. Never return the code in API responses.
-    console.info(`[password-reset] ${email} code=${code} expires=${passwordResetExpires.toISOString()}`)
+    const subject = 'Hera Pharmacy password reset code'
+    const text = `Your password reset code is ${code}. It expires in 15 minutes. If you did not request it, ignore this email.`
+    if (smtpConfigured()) {
+      void sendMail({ to: email, subject, text, html: `<p>${text}</p>` }).catch((error) =>
+        console.error('[password-reset] email failed:', error.message),
+      )
+    } else {
+      sendEmail(email, subject, text)
+    }
     res.json({
       ok: true,
       message,
@@ -362,7 +372,7 @@ authRouter.post('/reset-password', async (req, res, next) => {
     const user = await prisma.user.findUnique({ where: { email } })
     if (
       !user ||
-      user.role !== 'CUSTOMER' ||
+      (user.role !== 'CUSTOMER' && user.role !== 'RIDER') ||
       !user.passwordResetToken ||
       !user.passwordResetExpires ||
       user.passwordResetExpires.getTime() < Date.now()
@@ -383,8 +393,8 @@ authRouter.post('/reset-password', async (req, res, next) => {
     })
     await writeAudit({
       actorId: user.id,
-      action: 'customer.password_reset',
-      detail: 'Customer reset their password',
+      action: user.role === 'RIDER' ? 'rider.password_reset' : 'customer.password_reset',
+      detail: 'Password reset with email code',
       meta: { source: 'mobile_app' },
     }).catch(() => undefined)
 

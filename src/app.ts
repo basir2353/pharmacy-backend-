@@ -1,3 +1,5 @@
+import { rewardsRouter } from './routes/rewards.js'
+import { compareRouter } from './routes/compare.js'
 import { adminErpRouter } from './routes/adminErp.js'
 import { adminMedSubsRouter } from './routes/adminMedSubs.js'
 import { adminCabinetRouter } from './routes/adminCabinet.js'
@@ -107,6 +109,8 @@ export function createApp() {
   app.use('/admin/erp-subscriptions', adminErpRouter)
   app.use('/admin/medicine-subscriptions', adminMedSubsRouter)
   app.use('/admin/cabinet', adminCabinetRouter)
+  app.use('/compare', compareRouter)
+  app.use('/rewards', rewardsRouter)
   app.use('/family', familyRouter)
   app.use('/admin/pending-medicines', pendingMedicinesRouter)
   app.use('/admin/medicine-reports', medicineReportsAdminRouter)

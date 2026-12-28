@@ -1,0 +1,646 @@
+[1mdiff --cc prisma/schema.prisma[m
+[1mindex 4f5a538,a7b55c3..0000000[m
+[1m--- a/prisma/schema.prisma[m
+[1m+++ b/prisma/schema.prisma[m
+[36m@@@ -145,11 -221,22 +220,21 @@@[m [mmodel User [m
+    deskRole                DeskRole               @default(ORDER_STAFF)[m
+    storeId                 String?[m
+    store                   Store?                 @relation("StaffStore", fields: [storeId], references: [id])[m
+[31m-   canChangePrice          Boolean                @default(false)[m
+[31m-   canRefund               Boolean                @default(false)[m
+[32m+   canChangePrice             Boolean                @default(false)[m
+[32m+   canRefund                  Boolean                @default(false)[m
+[32m+   canVerifyMedicines         Boolean                @default(false)[m
+[32m+   canModerateProductReviews  Boolean                @default(false)[m
+    passwordResetToken      String?[m
+    passwordResetExpires    DateTime?[m
+[31m -  /** When false, reorder/refill reminder scheduler skips this customer. */[m
+    reorderRemindersEnabled Boolean                @default(true)[m
+[32m+   /** Customer UI language preference: en | ur */[m
+[32m+   preferredLanguage       String                 @default("en")[m
+[32m+   /**[m
+[32m+    * Notification preference flags (scanner + inbox). Example:[m
+[32m+    * { scannerAssistance: true, scannerReports: true, scannerReviews: true, prescriptions: true }[m
+[32m+    * Missing keys default to true. Never put medical detail into push/lock-screen text.[m
+[32m+    */[m
+[32m+   notificationPrefs       Json                   @default("{}")[m
+    createdAt               DateTime               @default(now())[m
+    orders                  Order[][m
+    threads                 MessageThread[][m
+[36m@@@ -302,51 -408,64 +406,101 @@@[m [mmodel PromoCode [m
+  }[m
+  [m
+  model Store {[m
+[31m -  id               String            @id @default(cuid())[m
+[31m -  code             String            @unique[m
+[31m -  name             String[m
+[32m +  id                    String                @id @default(cuid())[m
+[32m +  code                  String                @unique[m
+[32m +  name                  String[m
+    address               String[m
+[31m -  city                  String            @default("")[m
+[31m -  country               String            @default("")[m
+[32m +  city                  String                @default("")[m
+[32m +  country               String                @default("")[m
+    /// Admin-configured cities/areas this store delivers to (Pakistan-wide capable).[m
+[31m -  /// Empty = local radius / same-city rules only — never implied nationwide.[m
+[31m -  deliveryCities        Json              @default("[]")[m
+[32m +  /// Empty = local radius / same-city rules only â€” never implied nationwide.[m
+[32m +  deliveryCities        Json                  @default("[]")[m
+    maxDeliveryDistanceKm Float?[m
+    openUntil             String[m
+[32m++<<<<<<< HEAD[m
+[32m +  weeklyHours           Json                  @default("{}")[m
+[32m +  closedDays            Json                  @default("[]")[m
+[32m +  holidayHours          Json                  @default("[]")[m
+[32m +  mapLat                Float?[m
+[32m +  mapLng                Float?[m
+[32m +  rating                Float                 @default(0)[m
+[32m +  status                StoreStatus           @default(active)[m
+[32m +  isOpen                Boolean               @default(true)[m
+[32m +  acceptingOrders       Boolean               @default(true)[m
+[32m +  phone                 String                @default("")[m
+[32m +  pharmacist            String                @default("")[m
+[32m +  managerUserId         String?[m
+[32m +  managerUser           User?                 @relation("StoreManager", fields: [managerUserId], references: [id])[m
+[32m +  pharmacistUserId      String?[m
+[32m +  pharmacistUser        User?                 @relation("StorePharmacistUser", fields: [pharmacistUserId], references: [id])[m
+[32m +  lowStockThreshold     Int                   @default(12)[m
+[32m +  createdAt             DateTime              @default(now())[m
+[32m +  staff                 User[]                @relation("StaffStore")[m
+[32m +  products              Product[][m
+[32m +  services              Service[][m
+[32m +  chargeRules           ChargeRule[][m
+[32m +  riders                Rider[][m
+[32m +  orders                Order[][m
+[32m +  prescriptions         Prescription[][m
+[32m +  stockAlerts           StockAlert[][m
+[32m +  assignments           StoreAssignment[][m
+[32m +  invites               StaffInvite[][m
+[32m +  batches               InventoryBatch[][m
+[32m +  stockMovements        StockMovement[][m
+[32m +  deliveryOptions       StoreDeliveryOption[][m
+[32m +  audits                AuditLog[][m
+[32m +  storeReviews          StoreReview[][m
+[32m +  messageThreads        MessageThread[][m
+[32m +  codSubmissions        CodCashSubmission[][m
+[32m++=======[m
+[32m+   weeklyHours      Json              @default("{}")[m
+[32m+   closedDays       Json              @default("[]")[m
+[32m+   holidayHours     Json              @default("[]")[m
+[32m+   mapLat           Float?[m
+[32m+   mapLng           Float?[m
+[32m+   rating           Float             @default(0)[m
+[32m+   status           StoreStatus       @default(active)[m
+[32m+   isOpen           Boolean           @default(true)[m
+[32m+   acceptingOrders  Boolean           @default(true)[m
+[32m+   phone            String            @default("")[m
+[32m+   pharmacist       String            @default("")[m
+[32m+   managerUserId    String?[m
+[32m+   managerUser      User?             @relation("StoreManager", fields: [managerUserId], references: [id])[m
+[32m+   pharmacistUserId String?[m
+[32m+   pharmacistUser   User?             @relation("StorePharmacistUser", fields: [pharmacistUserId], references: [id])[m
+[32m+   lowStockThreshold Int              @default(12)[m
+[32m+   createdAt        DateTime          @default(now())[m
+[32m+   staff            User[]            @relation("StaffStore")[m
+[32m+   products         Product[][m
+[32m+   services         Service[][m
+[32m+   chargeRules      ChargeRule[][m
+[32m+   riders           Rider[][m
+[32m+   orders           Order[][m
+[32m+   prescriptions    Prescription[][m
+[32m+   stockAlerts      StockAlert[][m
+[32m+   assignments      StoreAssignment[][m
+[32m+   invites          StaffInvite[][m
+[32m+   batches          InventoryBatch[][m
+[32m+   stockMovements   StockMovement[][m
+[32m+   deliveryOptions  StoreDeliveryOption[][m
+[32m+   audits           AuditLog[][m
+[32m+   storeReviews     StoreReview[][m
+[32m+   productReviews   ProductReview[][m
+[32m+   messageThreads   MessageThread[][m
+[32m+   codSubmissions   CodCashSubmission[][m
+[32m+   creditAccounts   CustomerCreditAccount[][m
+[32m+   creditLedger     CreditLedgerEntry[][m
+[32m+   accounts         Account[][m
+[32m+   journalEntries   JournalEntry[][m
+[32m+   bankAccounts     BankAccount[][m
+[32m+   bankTransactions BankTransaction[][m
+[32m+   expenseCategories ExpenseCategory[][m
+[32m+   expenses         Expense[][m
+[32m+   doctors          Doctor[][m
+[32m+   doctorReferrals  DoctorReferral[][m
+[32m+   dutySchedules    RiderDutySchedule[][m
+[32m+   dutyShifts       RiderDutyShift[][m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+  }[m
+  [m
+  model StoreDeliveryOption {[m
+[36m@@@ -365,43 -484,43 +519,83 @@@[m
+  }[m
+  [m
+  model Rider {[m
+[32m++<<<<<<< HEAD[m
+[32m +  id                  String              @id @default(cuid())[m
+[32m +  storeId             String?[m
+[32m +  store               Store?              @relation(fields: [storeId], references: [id], onDelete: SetNull)[m
+[32m +  userId              String?             @unique[m
+[32m +  user                User?               @relation(fields: [userId], references: [id], onDelete: SetNull)[m
+[32m +  name                String[m
+[32m +  phone               String              @default("")[m
+[32m +  vehicle             String              @default("Bike")[m
+[32m +  notes               String              @default("")[m
+[32m +  active              Boolean             @default(false)[m
+[32m +  isPrimary           Boolean             @default(false)[m
+[32m +  approvalStatus      RiderApprovalStatus @default(pending)[m
+[32m +  idDocumentUrl       String              @default("")[m
+[32m +  licenseDocumentUrl  String              @default("")[m
+[32m +  vehicleDocumentUrl  String              @default("")[m
+[32m +  rejectedReason      String              @default("")[m
+[32m +  reviewedAt          DateTime?[m
+[32m +  lastLatitude        Float?[m
+[32m +  lastLongitude       Float?[m
+[32m +  /**[m
+[32m +   * Latest live GPS ping from the rider app.[m
+[32m +   */[m
+[32m +  lastLat             Float?[m
+[32m +  lastLng             Float?[m
+[32m +  lastLocationAt      DateTime?[m
+[32m +  isOnline            Boolean             @default(false)[m
+[32m +  onBreak             Boolean             @default(false)[m
+[32m +  address             String              @default("")[m
+[32m +  vehicleRegistration String              @default("")[m
+[32m +  emergencyContact    String              @default("")[m
+[32m +  emergencyPhone      String              @default("")[m
+[32m +  createdAt           DateTime            @default(now())[m
+[32m +  orders              Order[][m
+[32m +  notifications       RiderNotification[][m
+[32m +  deviceTokens        RiderDeviceToken[][m
+[32m +  codSubmissions      CodCashSubmission[][m
+[32m +  deliveryProofs      DeliveryProof[][m
+[32m++=======[m
+[32m+   id                   String               @id @default(cuid())[m
+[32m+   storeId              String?[m
+[32m+   store                Store?               @relation(fields: [storeId], references: [id], onDelete: SetNull)[m
+[32m+   userId               String?              @unique[m
+[32m+   user                 User?                @relation(fields: [userId], references: [id], onDelete: SetNull)[m
+[32m+   name                 String[m
+[32m+   phone                String               @default("")[m
+[32m+   vehicle              String               @default("Bike")[m
+[32m+   notes                String               @default("")[m
+[32m+   active               Boolean              @default(false)[m
+[32m+   isPrimary            Boolean              @default(false)[m
+[32m+   approvalStatus       RiderApprovalStatus  @default(pending)[m
+[32m+   idDocumentUrl        String               @default("")[m
+[32m+   licenseDocumentUrl   String               @default("")[m
+[32m+   vehicleDocumentUrl   String               @default("")[m
+[32m+   rejectedReason       String               @default("")[m
+[32m+   reviewedAt           DateTime?[m
+[32m+   /** Latest live GPS ping from the rider app (MOB delivery tracking). */[m
+[32m+   lastLat              Float?[m
+[32m+   lastLng              Float?[m
+[32m+   lastLocationAt       DateTime?[m
+[32m+   /** Rider app availability (GPS / assignment readiness). Distinct from admin `active`. */[m
+[32m+   isOnline             Boolean              @default(false)[m
+[32m+   /** Temporary pause — signed in but not receiving auto-assignments; GPS paused. */[m
+[32m+   onBreak              Boolean              @default(false)[m
+[32m+   address              String               @default("")[m
+[32m+   vehicleRegistration  String               @default("")[m
+[32m+   emergencyContact     String               @default("")[m
+[32m+   emergencyPhone       String               @default("")[m
+[32m+   createdAt            DateTime             @default(now())[m
+[32m+   orders               Order[][m
+[32m+   notifications        RiderNotification[][m
+[32m+   deviceTokens         RiderDeviceToken[][m
+[32m+   codSubmissions       CodCashSubmission[][m
+[32m+   deliveryProofs       DeliveryProof[][m
+[32m+   dutySchedules        RiderDutySchedule[][m
+[32m+   dutyShifts           RiderDutyShift[][m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+  [m
+    @@index([storeId, active])[m
+    @@index([storeId, isPrimary])[m
+[36m@@@ -467,29 -640,36 +717,55 @@@[m [mmodel Product [m
+    /// Optional retail barcode / QR payload. Null when unset (empty codes must not collide).[m
+    barcode           String?[m
+    name              String[m
+[31m -  brand             String           @default("hera.")[m
+[31m -  genericName       String           @default("")[m
+[31m -  strength          String           @default("")[m
+[31m -  category          String           @default("Medicines")[m
+[32m +  brand             String             @default("hera.")[m
+[32m +  genericName       String             @default("")[m
+[32m +  strength          String             @default("")[m
+[32m +  category          String             @default("Medicines")[m
+    categoryId        String?[m
+[31m -  categoryRef       Category?        @relation(fields: [categoryId], references: [id], onDelete: SetNull)[m
+[32m +  categoryRef       Category?          @relation(fields: [categoryId], references: [id], onDelete: SetNull)[m
+    companyId         String?[m
+[32m++<<<<<<< HEAD[m
+[32m +  company           Company?           @relation(fields: [companyId], references: [id], onDelete: SetNull)[m
+[32m +  unitLabel         String             @default("1 unit")[m
+[32m +  description       String             @default("")[m
+[32m +  imageUrl          String             @default("")[m
+[32m +  price             Decimal            @db.Decimal(12, 2)[m
+[32m +  stock             Int                @default(0)[m
+[32m +  batch             String             @default("")[m
+[32m +  expiry            String             @default("")[m
+[32m +  held              Boolean            @default(false)[m
+[32m +  onlineSale        Boolean            @default(true)[m
+[32m +  published         Boolean            @default(true)[m
+[32m +  rxRequired        Boolean            @default(false)[m
+[32m +  lowStockAlerts    Boolean            @default(true)[m
+[32m +  lowStockThreshold Int?[m
+[32m +  createdAt         DateTime           @default(now())[m
+[32m +  updatedAt         DateTime           @updatedAt[m
+[32m++=======[m
+[32m+   company           Company?         @relation(fields: [companyId], references: [id], onDelete: SetNull)[m
+[32m+   /// Optional link to canonical medicine identity (variants stay as separate Products).[m
+[32m+   medicineId        String?[m
+[32m+   medicine          Medicine?        @relation(fields: [medicineId], references: [id], onDelete: SetNull)[m
+[32m+   unitLabel         String           @default("1 unit")[m
+[32m+   description       String           @default("")[m
+[32m+   imageUrl          String           @default("")[m
+[32m+   price             Decimal          @db.Decimal(12, 2)[m
+[32m+   costPrice         Decimal?         @db.Decimal(12, 2)[m
+[32m+   stock             Int              @default(0)[m
+[32m+   batch             String           @default("")[m
+[32m+   expiry            String           @default("")[m
+[32m+   rackLocation      String           @default("")[m
+[32m+   held              Boolean          @default(false)[m
+[32m+   onlineSale        Boolean          @default(true)[m
+[32m+   published         Boolean          @default(true)[m
+[32m+   rxRequired        Boolean          @default(false)[m
+[32m+   lowStockAlerts    Boolean          @default(true)[m
+[32m+   lowStockThreshold Int?[m
+[32m+   rating            Float            @default(0)[m
+[32m+   reviewCount       Int              @default(0)[m
+[32m+   createdAt         DateTime         @default(now())[m
+[32m+   updatedAt         DateTime         @updatedAt[m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+    orderItems        OrderItem[][m
+    stockAlerts       StockAlert[][m
+    batches           InventoryBatch[][m
+[36m@@@ -580,75 -1019,79 +1115,107 @@@[m [mmodel ChargeRule [m
+  }[m
+  [m
+  model Order {[m
+[31m -  id                   String              @id @default(cuid())[m
+[31m -  number               String              @unique[m
+[31m -  customerId           String[m
+[31m -  customer             User                @relation(fields: [customerId], references: [id])[m
+[31m -  storeId              String[m
+[31m -  store                Store               @relation(fields: [storeId], references: [id])[m
+[31m -  checkoutGroupId      String?[m
+[31m -  checkoutGroup        CheckoutGroup?      @relation(fields: [checkoutGroupId], references: [id], onDelete: SetNull)[m
+[31m -  paymentTransactionId String?[m
+[31m -  paymentTransaction   PaymentTransaction? @relation(fields: [paymentTransactionId], references: [id], onDelete: SetNull)[m
+[31m -  riderId              String?[m
+[31m -  rider                Rider?              @relation(fields: [riderId], references: [id], onDelete: SetNull)[m
+[31m -  status               OrderStatus         @default(placed)[m
+[31m -  paymentStatus        PaymentStatus       @default(paid)[m
+[31m -  channel              String              @default("Mobile app")[m
+[31m -  deliveryType         String[m
+[31m -  paymentLabel         String[m
+[31m -  addressLine          String              @default("")[m
+[31m -  recipientName        String              @default("")[m
+[31m -  recipientPhone       String              @default("")[m
+[31m -  addressJson          Json?[m
+[31m -  deliveryDistanceKm   Float?[m
+[31m -  prescriptionNumber   String              @default("")[m
+[31m -  cancelReason         String              @default("")[m
+[31m -  refundReason         String              @default("")[m
+[31m -  refundAmount         Decimal             @default(0) @db.Decimal(12, 2)[m
+[31m -  /** Set at create for COD orders (= order total). Null for online-paid orders. */[m
+[31m -  codExpectedAmount    Decimal?            @db.Decimal(12, 2)[m
+[31m -  /** Amount the rider recorded at delivery. Null until successful COD collection. */[m
+[31m -  codCollectedAmount   Decimal?            @db.Decimal(12, 2)[m
+[31m -  codCollectedAt       DateTime?[m
+[31m -  codCollectionNote    String              @default("")[m
+[31m -  /** SHA-256 hash of delivery OTP (never store plaintext). */[m
+[31m -  deliveryOtpHash      String?[m
+[31m -  deliveryOtpExpiresAt DateTime?[m
+[31m -  deliveryOtpAttempts  Int                 @default(0)[m
+[31m -  deliveryOtpVerifiedAt DateTime?[m
+[31m -  deliveryOtpSentAt    DateTime?[m
+[31m -  /** Rider marked arrived at customer; used to trigger first OTP email. */[m
+[31m -  deliveryArrivedAt    DateTime?[m
+[31m -  /** Email channel status for the latest OTP: pending | sent | failed */[m
+[31m -  deliveryOtpEmailStatus String             @default("")[m
+[31m -  deliveryOtpEmailError  String             @default("")[m
+[32m +  id                     String                 @id @default(cuid())[m
+[32m +  number                 String                 @unique[m
+[32m +  customerId             String[m
+[32m +  customer               User                   @relation(fields: [customerId], references: [id])[m
+[32m +  storeId                String[m
+[32m +  store                  Store                  @relation(fields: [storeId], references: [id])[m
+[32m +  checkoutGroupId        String?[m
+[32m +  checkoutGroup          CheckoutGroup?         @relation(fields: [checkoutGroupId], references: [id], onDelete: SetNull)[m
+[32m +  paymentTransactionId   String?[m
+[32m +  paymentTransaction     PaymentTransaction?    @relation(fields: [paymentTransactionId], references: [id], onDelete: SetNull)[m
+[32m +  riderId                String?[m
+[32m +  rider                  Rider?                 @relation(fields: [riderId], references: [id], onDelete: SetNull)[m
+[32m +  status                 OrderStatus            @default(placed)[m
+[32m +  paymentStatus          PaymentStatus          @default(paid)[m
+[32m +  channel                String                 @default("Mobile app")[m
+[32m +  deliveryType           String[m
+[32m +  paymentLabel           String[m
+[32m +  addressLine            String                 @default("")[m
+[32m +  recipientName          String                 @default("")[m
+[32m +  recipientPhone         String                 @default("")[m
+[32m +  addressJson            Json?[m
+[32m +  deliveryDistanceKm     Float?[m
+[32m +  prescriptionNumber     String                 @default("")[m
+[32m +  cancelReason           String                 @default("")[m
+[32m +  refundReason           String                 @default("")[m
+[32m +  refundAmount           Decimal                @default(0) @db.Decimal(12, 2)[m
+[32m +  /**[m
+[32m +   * Set at create for COD orders (= order total). Null for online-paid orders.[m
+[32m +   */[m
+[32m +  codExpectedAmount      Decimal?               @db.Decimal(12, 2)[m
+[32m +  /**[m
+[32m +   * Amount the rider recorded at delivery. Null until successful COD collection.[m
+[32m +   */[m
+[32m +  codCollectedAmount     Decimal?               @db.Decimal(12, 2)[m
+[32m +  codCollectedAt         DateTime?[m
+[32m +  codCollectionNote      String                 @default("")[m
+[32m +  /**[m
+[32m +   * SHA-256 hash of delivery OTP (never store plaintext).[m
+[32m +   */[m
+[32m +  deliveryOtpHash        String?[m
+[32m +  deliveryOtpExpiresAt   DateTime?[m
+[32m +  deliveryOtpAttempts    Int                    @default(0)[m
+[32m +  deliveryOtpVerifiedAt  DateTime?[m
+[32m +  deliveryOtpSentAt      DateTime?[m
+[32m +  /**[m
+[32m +   * Rider marked arrived at customer; used to trigger first OTP email.[m
+[32m +   */[m
+[32m +  deliveryArrivedAt      DateTime?[m
+[32m +  /**[m
+[32m +   * Email channel status for the latest OTP: pending | sent | failed[m
+[32m +   */[m
+[32m +  deliveryOtpEmailStatus String                 @default("")[m
+[32m +  deliveryOtpEmailError  String                 @default("")[m
+    deliveryOtpEmailSentAt DateTime?[m
+[32m++<<<<<<< HEAD[m
+[32m +  deliveredAt            DateTime?[m
+[32m +  productSubtotal        Decimal                @db.Decimal(12, 2)[m
+[32m +  deliveryCharge         Decimal                @db.Decimal(12, 2)[m
+[32m +  serviceCharge          Decimal                @db.Decimal(12, 2)[m
+[32m +  bfpCharge              Decimal                @db.Decimal(12, 2)[m
+[32m +  discount               Decimal                @default(0) @db.Decimal(12, 2)[m
+[32m +  total                  Decimal                @db.Decimal(12, 2)[m
+[32m +  createdAt              DateTime               @default(now())[m
+[32m +  items                  OrderItem[][m
+[32m +  charges                OrderCharge[][m
+[32m +  activities             OrderActivity[][m
+[32m +  messages               OrderMessage[][m
+[32m +  storeReview            StoreReview?[m
+[32m +  codSubmissionItem      CodCashSubmissionItem?[m
+[32m +  deliveryProofs         DeliveryProof[][m
+[32m++=======[m
+[32m+   deliveredAt          DateTime?[m
+[32m+   /** Pharmacy handover barcode/QR verified by assigned rider before pickup. */[m
+[32m+   pickupVerifiedAt         DateTime?[m
+[32m+   pickupVerifiedCodeNorm   String              @default("")[m
+[32m+   pickupVerifiedByRiderId  String?[m
+[32m+   /** POD GPS captured at successful delivery confirmation. */[m
+[32m+   podLat                   Float?[m
+[32m+   podLng                   Float?[m
+[32m+   podGpsVerified           Boolean             @default(false)[m
+[32m+   podGpsDistanceM          Float?[m
+[32m+   deliveryFailedAt         DateTime?[m
+[32m+   deliveryFailReason       String              @default("")[m
+[32m+   productSubtotal      Decimal             @db.Decimal(12, 2)[m
+[32m+   deliveryCharge       Decimal             @db.Decimal(12, 2)[m
+[32m+   taxRate              Decimal?            @db.Decimal(5, 2)[m
+[32m+   taxAmount            Decimal?            @db.Decimal(12, 2)[m
+[32m+   serviceCharge        Decimal             @db.Decimal(12, 2)[m
+[32m+   bfpCharge            Decimal             @db.Decimal(12, 2)[m
+[32m+   discount             Decimal             @default(0) @db.Decimal(12, 2)[m
+[32m+   total                Decimal             @db.Decimal(12, 2)[m
+[32m+   createdAt            DateTime            @default(now())[m
+[32m+   items                OrderItem[][m
+[32m+   charges              OrderCharge[][m
+[32m+   activities           OrderActivity[][m
+[32m+   messages             OrderMessage[][m
+[32m+   storeReview          StoreReview?[m
+[32m+   productReviews       ProductReview[][m
+[32m+   codSubmissionItem    CodCashSubmissionItem?[m
+[32m+   deliveryProofs       DeliveryProof[][m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+  [m
+    @@index([storeId, createdAt])[m
+    @@index([customerId])[m
+[36m@@@ -714,24 -1151,28 +1281,47 @@@[m [mmodel CodReconciliation [m
+    @@index([adminId, createdAt])[m
+  }[m
+  [m
+[32m++<<<<<<< HEAD[m
+[32m +/**[m
+[32m + * Private delivery photo proof (served only via authenticated endpoints).[m
+[32m + */[m
+[32m +model DeliveryProof {[m
+[32m +  id         String   @id @default(cuid())[m
+[32m +  orderId    String[m
+[32m +  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)[m
+[32m +  riderId    String[m
+[32m +  rider      Rider    @relation(fields: [riderId], references: [id], onDelete: Restrict)[m
+[32m +  /**[m
+[32m +   * Relative path under private/delivery-proofs â€” never a public URL.[m
+[32m +   */[m
+[32m +  storageKey String[m
+[32m +  mimeType   String   @default("image/jpeg")[m
+[32m +  byteSize   Int      @default(0)[m
+[32m +  createdAt  DateTime @default(now())[m
+[32m++=======[m
+[32m+ /** Private delivery evidence (photo / signature / failed-delivery) — authenticated download only. */[m
+[32m+ model DeliveryProof {[m
+[32m+   id           String   @id @default(cuid())[m
+[32m+   orderId      String[m
+[32m+   order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)[m
+[32m+   riderId      String[m
+[32m+   rider        Rider    @relation(fields: [riderId], references: [id], onDelete: Restrict)[m
+[32m+   /** photo | signature | failed_evidence */[m
+[32m+   kind         String   @default("photo")[m
+[32m+   /** Relative path under private/delivery-proofs — never a public URL. */[m
+[32m+   storageKey   String[m
+[32m+   mimeType     String   @default("image/jpeg")[m
+[32m+   byteSize     Int      @default(0)[m
+[32m+   lat          Float?[m
+[32m+   lng          Float?[m
+[32m+   gpsVerified  Boolean  @default(false)[m
+[32m+   gpsDistanceM Float?[m
+[32m+   note         String   @default("")[m
+[32m+   createdAt    DateTime @default(now())[m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+  [m
+    @@index([orderId, createdAt])[m
+[32m+   @@index([orderId, kind])[m
+    @@index([riderId, createdAt])[m
+  }[m
+  [m
+[1mdiff --cc src/routes/customerOrders.ts[m
+[1mindex 25dbc0c,ea06190..0000000[m
+[1m--- a/src/routes/customerOrders.ts[m
+[1m+++ b/src/routes/customerOrders.ts[m
+[36m@@@ -172,44 -179,41 +174,60 @@@[m [mcustomerOrderRouter.post('/checkout', a[m
+        recipientPhone = contact.phone[m
+        addressLine = ''[m
+      } else {[m
+[31m -      const raw = (body.address ?? {}) as Record<string, unknown>[m
+[31m -      const lineParts = String(body.addressLine ?? raw.line ?? '')[m
+[31m -        .split(',')[m
+[31m -        .map((part) => part.trim())[m
+[31m -        .filter(Boolean)[m
+[31m -      const textOr = (value: unknown, fallback: string, min = 2) => {[m
+[31m -        const text = String(value ?? '').trim()[m
+[31m -        return text.length >= min ? text : fallback[m
+[31m -      }[m
+[31m -      let cityGuess = lineParts.length >= 2 ? lineParts[lineParts.length - 1] : 'City'[m
+[31m -      if (/^[A-Z]{2}$/i.test(cityGuess) && lineParts.length >= 3) {[m
+[31m -        cityGuess = lineParts[lineParts.length - 2][m
+[32m +      let raw: Record<string, unknown>[m
+[32m +[m
+[32m +      if (body.addressId) {[m
+[32m +        const savedAddress = await prisma.customerAddress.findFirst({[m
+[32m +          where: {[m
+[32m +            id: body.addressId,[m
+[32m +            customerId: req.user!.id,[m
+[32m +          },[m
+[32m +        })[m
+[32m +[m
+[32m +        if (!savedAddress) {[m
+[32m +          throw new HttpError(400, 'Selected delivery address was not found')[m
+[32m +        }[m
+[32m +[m
+[32m +        raw = {[m
+[32m +          label: savedAddress.label,[m
+[32m +          recipientName: savedAddress.recipientName,[m
+[32m +          phone: savedAddress.phone,[m
+[32m +          houseNo: savedAddress.houseNo,[m
+[32m +          street: savedAddress.street,[m
+[32m +          area: savedAddress.subCity,[m
+[32m +          city: savedAddress.city,[m
+[32m +          state: savedAddress.state,[m
+[32m +          country: savedAddress.country,[m
+[32m +          landmark: savedAddress.landmark,[m
+[32m +          deliveryInstructions: savedAddress.deliveryInstructions,[m
+[32m +          lat: savedAddress.latitude,[m
+[32m +          lng: savedAddress.longitude,[m
+[32m +          isDefault: savedAddress.isDefault,[m
+[32m +        }[m
+[32m +      } else if (body.address) {[m
+[32m +        raw = body.address as Record<string, unknown>[m
+        } else {[m
+[31m -        cityGuess = cityGuess.replace(/\s+[A-Z]{2}$/i, '').trim() || cityGuess[m
+[31m -      }[m
+[31m -      // Pad 1-character saved fields (e.g. area "d") so checkout is not blocked after card pay.[m
+[31m -      const pad = (value: unknown, fallback: string) => {[m
+[31m -        const text = String(value ?? '').trim()[m
+[31m -        if (!text) return fallback[m
+[31m -        return text.length >= 2 ? text : `${text}${fallback}`.slice(0, 80)[m
+[32m +        throw new HttpError(400, 'Select a saved Pakistani delivery address')[m
+        }[m
+[32m +[m
+        const address = assertDeliveryAddress([m
+[32m++<<<<<<< HEAD[m
+[32m +        deliveryAddressSchema.parse(raw),[m
+[32m++=======[m
+[32m+         deliveryAddressSchema.parse({[m
+[32m+           label: textOr(raw.label, 'Home', 1),[m
+[32m+           recipientName: textOr(raw.recipientName, textOr(body.recipientName, 'Customer')),[m
+[32m+           phone: textOr(raw.phone, textOr(body.recipientPhone, '+10000000000', 8), 8),[m
+[32m+           houseNo: textOr(raw.houseNo, 'N/A', 1),[m
+[32m+           street: pad(raw.street, lineParts[0] || body.addressLine || 'Address'),[m
+[32m+           area: pad(raw.area, 'Local area'),[m
+[32m+           city: pad(raw.city, cityGuess.length >= 2 ? cityGuess : 'City'),[m
+[32m+           landmark: String(raw.landmark ?? '').trim(),[m
+[32m+           deliveryInstructions: String(raw.deliveryInstructions ?? '').trim(),[m
+[32m+           ...resolveCheckoutCoords(raw),[m
+[32m+           isDefault: Boolean(raw.isDefault),[m
+[32m+         }),[m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+        )[m
+        recipientName = address.recipientName[m
+        recipientPhone = address.phone[m
+[1mdiff --cc src/services/mobileConfig.ts[m
+[1mindex 23a42e5,4272396..0000000[m
+[1m--- a/src/services/mobileConfig.ts[m
+[1m+++ b/src/services/mobileConfig.ts[m
+[36m@@@ -99,29 -90,9 +99,29 @@@[m [mexport const DEFAULT_MOBILE_CONFIG: Mob[m
+      {[m
+        id: 'm3',[m
+        role: 'assistant',[m
+[31m-       text: 'For mild headache and fever, Yakapsule 500mg is commonly recommended: 1 tablet up to 3 times a day for 5 days. Stay hydrated and rest.',[m
+[32m+       text: 'I can search this pharmacy’s catalog for matching products. For medical advice, dosages, or side effects, please use Pharmacist Chat or speak with a doctor.',[m
+      },[m
+    ],[m
+[32m +  healthTips: [[m
+[32m +    {[m
+[32m +      id: 'hydrate',[m
+[32m +      title: 'Stay hydrated',[m
+[32m +      body: 'Drink water regularly, especially when taking medicines that need food or fluids.',[m
+[32m +      icon: 'water-outline',[m
+[32m +    },[m
+[32m +    {[m
+[32m +      id: 'rx-safety',[m
+[32m +      title: 'Rx safety first',[m
+[32m +      body: 'Never share prescription medicines. Upload your Rx so a pharmacist can verify it.',[m
+[32m +      icon: 'shield-checkmark-outline',[m
+[32m +    },[m
+[32m +    {[m
+[32m +      id: 'reminders',[m
+[32m +      title: 'Never miss a dose',[m
+[32m +      body: 'Set refill and dose reminders so chronic medicines stay on schedule.',[m
+[32m +      icon: 'alarm-outline',[m
+[32m +    },[m
+[32m +  ],[m
+    tracking: {[m
+      riderName: 'Alex',[m
+      expressEtaMinutes: 25,[m
+[36m@@@ -208,12 -187,7 +220,16 @@@[m [mexport function normalizeMobileConfig(r[m
+        ? value.deliveryOptions[m
+        : DEFAULT_MOBILE_CONFIG.deliveryOptions,[m
+      paymentMethods: normalizePaymentMethods(value.paymentMethods),[m
+[32m++<<<<<<< HEAD[m
+[32m +    aiMessages: Array.isArray(value.aiMessages) && value.aiMessages.length[m
+[32m +      ? value.aiMessages[m
+[32m +      : DEFAULT_MOBILE_CONFIG.aiMessages,[m
+[32m +    healthTips: Array.isArray(value.healthTips) && value.healthTips.length[m
+[32m +      ? value.healthTips[m
+[32m +      : DEFAULT_MOBILE_CONFIG.healthTips,[m
+[32m++=======[m
+[32m+     aiMessages: sanitizeAiMessages(value.aiMessages),[m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+      tracking: {[m
+        riderName: value.tracking?.riderName?.trim() || DEFAULT_MOBILE_CONFIG.tracking.riderName,[m
+        expressEtaMinutes: Number(value.tracking?.expressEtaMinutes) || DEFAULT_MOBILE_CONFIG.tracking.expressEtaMinutes,[m
+[1mdiff --cc src/services/orders.ts[m
+[1mindex 8ba05a1,fa3df97..0000000[m
+[1m--- a/src/services/orders.ts[m
+[1m+++ b/src/services/orders.ts[m
+[36m@@@ -421,7 -342,7 +422,11 @@@[m [mexport async function placeOrder(input[m
+          where: { orderNumber: number, productId: line.product.id, reason: 'order_fulfillment' },[m
+        })[m
+        if (existingMove) continue[m
+[32m++<<<<<<< HEAD[m
+[32m +      // Leave userId null for customer checkout ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â stock log is system/order driven, not a desk staff edit.[m
+[32m++=======[m
+[32m+       // Leave userId null for customer checkout — stock log is system/order driven, not a desk staff edit.[m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+        await tx.stockMovement.create({[m
+          data: {[m
+            productId: line.product.id,[m
+[36m@@@ -566,7 -474,7 +571,11 @@@[m
+        userId: assignedRider.userId,[m
+        type: 'order',[m
+        title: 'New delivery order',[m
+[32m++<<<<<<< HEAD[m
+[32m +      body: `${order.number} at ${order.store.name} ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â confirm, pick up the medicine, then deliver to the customer.`,[m
+[32m++=======[m
+[32m+       body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,[m
+[32m++>>>>>>> a6e6c3bfb48da79139781b52a801153160a44990[m
+        data: {[m
+          orderNumber: order.number,[m
+          storeId: order.storeId,[m

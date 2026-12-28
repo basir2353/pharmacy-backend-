@@ -2147,3 +2147,12 @@ model StoreSubscription {
 
   @@index([storeId])
 }
+model MedicineEquivalent {
+  id             String   @id @default(cuid())
+  medicineAId    String
+  medicineBId    String
+  pharmacistName String
+  createdAt      DateTime @default(now())
+
+  @@unique([medicineAId, medicineBId])
+}
