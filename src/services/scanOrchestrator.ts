@@ -24,8 +24,22 @@ async function safetyForIdentified(input: {
 }) {
   if (!input.customerId) return null
   try {
+    const selfProfile = await prisma.familyMember.findFirst({
+      where: {
+        ownerId: input.customerId,
+        isSelf: true,
+        isActive: true,
+      },
+      select: { id: true },
+    })
+
+    if (!selfProfile) {
+      throw new Error('Active Self family profile not found')
+    }
+
     return await buildSafetyBundle({
       customerId: input.customerId,
+      familyMemberId: selfProfile.id,
       medicineId: input.medicineId,
       genericName: input.genericName,
       activeIngredients: input.activeIngredients || input.genericName,
@@ -238,7 +252,7 @@ export async function resolveBarcodeScan(input: {
       return {
         matchStatus: (pending.pending ? 'pending_review' : 'unidentified') as MatchStatus | 'pending_review',
         matchLabel: pending.pending
-          ? 'No catalog match — submitted for medicine review'
+          ? 'No catalog match â€” submitted for medicine review'
           : 'No medicine matched this barcode',
         exactMatch: null,
         possibleMatches: [],
@@ -534,7 +548,7 @@ export async function resolveOcrIdentifyScan(input: {
     needsAssistanceRecommended = true
     matchLabel =
       ai?.uncertaintyReason ||
-      'Low confidence image — take a clearer photo or ask a pharmacist for assistance'
+      'Low confidence image â€” take a clearer photo or ask a pharmacist for assistance'
   } else if (matchStatus === 'unidentified') {
     const pending = await createOrLinkPendingMedicine({
       fields: extractedFields,
@@ -558,10 +572,10 @@ export async function resolveOcrIdentifyScan(input: {
       matchStatus = 'pending_review'
       matchLabel =
         pending.reason === 'uncertain_duplicate'
-          ? 'Possible new medicine — duplicate review required'
+          ? 'Possible new medicine â€” duplicate review required'
           : pending.reason === 'exact_fingerprint'
             ? 'Linked to an existing pending medicine review'
-            : 'No catalog match — submitted for medicine review'
+            : 'No catalog match â€” submitted for medicine review'
     }
   }
 

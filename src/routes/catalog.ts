@@ -18,6 +18,7 @@ import {
 import { filterStoresAvailableToCustomer } from '../services/availableStores.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { money } from '../services/money.js'
+import { notifyScanSafetyAlert } from '../services/notifications.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
 import { sellableStock } from '../services/inventory.js'
 import { findMedicineAlternatives } from '../services/medicineAlternatives.js'
@@ -495,6 +496,11 @@ catalogRouter.get('/lookup', optionalAuth, async (req, res, next) => {
         storeId,
         customerId: req.user.id,
       })
+      await notifyScanSafetyAlert({
+        customerId: req.user.id,
+        safety: 'safety' in resolved ? resolved.safety : undefined,
+        scanKey: `barcode:${code}`,
+      })
       if (resolved.matchStatus === 'exact' && resolved.exactMatch) {
         return res.json({
           product: resolved.exactMatch,
@@ -564,6 +570,11 @@ catalogRouter.post('/scan/barcode', optionalAuth, scanAnalyzeRateLimit({ max: 60
       code: body.code,
       storeId: body.storeId,
       customerId,
+    })
+    await notifyScanSafetyAlert({
+      customerId,
+      safety: 'safety' in resolved ? resolved.safety : undefined,
+      scanKey: `barcode:${body.code}`,
     })
     res.json(resolved)
   } catch (error) {
@@ -879,6 +890,11 @@ catalogRouter.post(
         storeId: body.storeId,
         customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
       })
+      await notifyScanSafetyAlert({
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        safety: resolved.safety,
+        scanKey: `identify:${body.productId || body.query || body.scannedText || 'scan'}`.slice(0, 80),
+      })
       res.json(resolved)
     } catch (error) {
       next(
@@ -967,6 +983,11 @@ catalogRouter.post('/scan/analyze', optionalAuth, scanAnalyzeRateLimit(), (req, 
         customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
         imageBuffer: req.file.buffer,
         aiResult: visionResult,
+      })
+      await notifyScanSafetyAlert({
+        customerId: req.user?.role === 'CUSTOMER' ? req.user.id : undefined,
+        safety: resolved.safety,
+        scanKey: `image:${resolved.pendingMedicine?.id || resolved.exactMatch?.id || 'scan'}`,
       })
       if (resolved.pendingMedicine?.id) {
         const ext = req.file.mimetype === 'image/png' ? 'png' : 'jpg'

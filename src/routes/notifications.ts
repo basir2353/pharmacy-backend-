@@ -1,19 +1,22 @@
-import { Router } from 'express'
+import { Router, type Request, type Response } from 'express'
 import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { getFcmStatus } from '../services/fcm.js'
-import { customerPushStatusNote } from '../services/notifications.js'
+import {
+  customerPushStatusNote,
+  DEFAULT_CUSTOMER_NOTIFICATION_PREFS,
+} from '../services/notifications.js'
 
 export const notificationRouter = Router()
 notificationRouter.use(requireAuth, requireRole('CUSTOMER'))
 
-notificationRouter.get('/mine', async (req, res) => {
+async function listMine(req: Request, res: Response) {
   const items = await prisma.customerNotification.findMany({
     where: { customerId: req.user!.id },
     orderBy: { createdAt: 'desc' },
-    take: 80,
+    take: 100,
   })
   const unreadCount = await prisma.customerNotification.count({
     where: { customerId: req.user!.id, read: false },
@@ -30,7 +33,10 @@ notificationRouter.get('/mine', async (req, res) => {
       createdAt: item.createdAt.toISOString(),
     })),
   })
-})
+}
+
+notificationRouter.get('/', listMine)
+notificationRouter.get('/mine', listMine)
 
 notificationRouter.post('/read', async (req, res, next) => {
   try {
@@ -59,12 +65,22 @@ notificationRouter.post('/read', async (req, res, next) => {
   }
 })
 
-const defaultPrefs = {
-  scannerAssistance: true,
-  scannerReports: true,
-  scannerReviews: true,
-  prescriptions: true,
-}
+const defaultPrefs = { ...DEFAULT_CUSTOMER_NOTIFICATION_PREFS }
+
+const preferencePatchSchema = z.object({
+  orders: z.boolean().optional(),
+  payments: z.boolean().optional(),
+  prescriptions: z.boolean().optional(),
+  cabinet: z.boolean().optional(),
+  reminders: z.boolean().optional(),
+  scannerAssistance: z.boolean().optional(),
+  scannerReports: z.boolean().optional(),
+  scannerReviews: z.boolean().optional(),
+  family: z.boolean().optional(),
+  subscriptions: z.boolean().optional(),
+  store: z.boolean().optional(),
+  account: z.boolean().optional(),
+})
 
 notificationRouter.get('/preferences', async (req, res, next) => {
   try {
@@ -155,14 +171,7 @@ notificationRouter.patch('/preferences', async (req, res, next) => {
     const body = z
       .object({
         preferredLanguage: z.enum(['en', 'ur']).optional(),
-        preferences: z
-          .object({
-            scannerAssistance: z.boolean().optional(),
-            scannerReports: z.boolean().optional(),
-            scannerReviews: z.boolean().optional(),
-            prescriptions: z.boolean().optional(),
-          })
-          .optional(),
+        preferences: preferencePatchSchema.optional(),
       })
       .parse(req.body)
 
@@ -178,7 +187,9 @@ notificationRouter.patch('/preferences', async (req, res, next) => {
         : {}
     const nextPrefs = {
       ...defaultPrefs,
-      ...existing,
+      ...Object.fromEntries(
+        Object.entries(existing).filter(([, value]) => typeof value === 'boolean'),
+      ),
       ...(body.preferences || {}),
     }
     const user = await prisma.user.update({

@@ -21,3 +21,7 @@ tmp-*.mjs
 *service-account*.json
 firebase-service-account.json
 **/secrets/
+
+*.bak
+*.before-*
+*.backup*

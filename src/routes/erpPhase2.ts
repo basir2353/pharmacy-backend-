@@ -10,6 +10,7 @@ import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { dec, money } from '../services/money.js'
 import { dec2, ensureDefaultAccounts, postSalesReturnCogsJournal, postSalesReturnJournal } from '../services/accounting.js'
+import { notifyCustomer } from '../services/notifications.js'
 import { assertStoreAccess, canManageOrders, resolveAuthorizedStores, writeAudit } from '../services/permissions.js'
 
 const execFileAsync = promisify(execFile)
@@ -352,6 +353,18 @@ erpPhase2Router.post('/returns', async (req, res, next) => {
       detail: `Processed ${created.returnNumber} for ${order.number} (${refundAmount.toFixed(2)})`,
       meta: { returnNumber: created.returnNumber, orderNumber: order.number, refundAmount, restocked: body.restock },
     }).catch(() => undefined)
+
+    await notifyCustomer({
+      customerId: order.customerId,
+      type: 'refund',
+      title: 'Refund update',
+      body: `A return was processed for ${order.number}. Open the order for details.`,
+      data: {
+        orderNumber: order.number,
+        returnNumber: created.returnNumber,
+        kind: 'sales_return',
+      },
+    })
 
     res.status(201).json({
       item: {

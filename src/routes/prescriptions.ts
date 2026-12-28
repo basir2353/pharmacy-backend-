@@ -9,6 +9,7 @@ import { HttpError } from '../lib/http.js'
 import { resolveUploadPath, sendPrivateFile } from '../lib/privateUpload.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
+import { resolveFamilyAccess } from '../services/familyAccess.js'
 import {
   extractCandidatesFromText,
   matchCatalog,
@@ -96,6 +97,7 @@ function mapPrescription(item: {
   customerNote: string
   notes: string
   storeId: string
+  familyMemberId?: string | null
   submittedAt: Date
   updatedAt: Date
   quoteItems?: unknown
@@ -128,6 +130,7 @@ function mapPrescription(item: {
     customerNote: item.customerNote,
     notes: item.notes,
     storeId: item.storeId,
+    familyMemberId: item.familyMemberId ?? null,
     storeName: item.store?.name ?? '',
     storeAddress: item.store?.address ?? '',
     submittedAt: item.submittedAt.toISOString(),
@@ -145,14 +148,25 @@ function mapPrescription(item: {
 export const prescriptionRouter = Router()
 prescriptionRouter.use(requireAuth, requireRole('CUSTOMER'))
 
-prescriptionRouter.get('/mine', async (req, res) => {
-  const items = await prisma.prescription.findMany({
-    where: { customerId: req.user!.id },
-    include: { store: true },
-    orderBy: { submittedAt: 'desc' },
-    take: 50,
-  })
-  res.json({ prescriptions: items.map(mapPrescription) })
+prescriptionRouter.get('/mine', async (req, res, next) => {
+  try {
+    const requestedMemberId =
+      typeof req.query.familyMemberId === 'string' ? req.query.familyMemberId : undefined
+    const access = await resolveFamilyAccess({
+      actorId: req.user!.id,
+      familyMemberId: requestedMemberId,
+      permission: 'viewPrescriptions',
+    })
+    const items = await prisma.prescription.findMany({
+      where: { customerId: access.ownerId, familyMemberId: access.familyMemberId },
+      include: { store: true },
+      orderBy: { submittedAt: 'desc' },
+      take: 50,
+    })
+    res.json({ prescriptions: items.map(mapPrescription) })
+  } catch (error) {
+    next(error)
+  }
 })
 
 prescriptionRouter.post('/identify', async (req, res, next) => {
@@ -236,8 +250,19 @@ prescriptionRouter.post('/match', async (req, res, next) => {
 
 prescriptionRouter.get('/:number/image', async (req, res, next) => {
   try {
+    const requestedMemberId =
+      typeof req.query.familyMemberId === 'string' ? req.query.familyMemberId : undefined
+    const access = await resolveFamilyAccess({
+      actorId: req.user!.id,
+      familyMemberId: requestedMemberId,
+      permission: 'viewPrescriptions',
+    })
     const item = await prisma.prescription.findFirst({
-      where: { number: req.params.number, customerId: req.user!.id },
+      where: {
+        number: req.params.number,
+        customerId: access.ownerId,
+        familyMemberId: access.familyMemberId,
+      },
       select: { imageUrl: true, number: true },
     })
     if (!item?.imageUrl) throw new HttpError(404, 'Prescription image not found')
@@ -284,8 +309,19 @@ prescriptionRouter.post('/:number/quote/respond', async (req, res, next) => {
 
 prescriptionRouter.get('/:number', async (req, res, next) => {
   try {
+    const requestedMemberId =
+      typeof req.query.familyMemberId === 'string' ? req.query.familyMemberId : undefined
+    const access = await resolveFamilyAccess({
+      actorId: req.user!.id,
+      familyMemberId: requestedMemberId,
+      permission: 'viewPrescriptions',
+    })
     const item = await prisma.prescription.findFirst({
-      where: { number: req.params.number, customerId: req.user!.id },
+      where: {
+        number: req.params.number,
+        customerId: access.ownerId,
+        familyMemberId: access.familyMemberId,
+      },
       include: { store: true },
     })
     if (!item) throw new HttpError(404, 'Prescription not found')
@@ -302,6 +338,7 @@ prescriptionRouter.post('/', (req, res, next) => {
       const body = z
         .object({
           storeId: z.string().min(1),
+          familyMemberId: z.string().trim().min(1).max(100).optional(),
           uploadType: z.enum(['medicine_packaging', 'prescription']).default('prescription'),
           scannedText: z.string().max(4000).optional(),
           imageHash: z.string().max(128).optional(),
@@ -323,7 +360,16 @@ prescriptionRouter.post('/', (req, res, next) => {
           quantity: req.body.quantity,
           linkedProductId: req.body.linkedProductId,
           detectedDetails: req.body.detectedDetails,
+          familyMemberId: req.body.familyMemberId,
         })
+      const access = await resolveFamilyAccess({
+        actorId: req.user!.id,
+        familyMemberId: body.familyMemberId,
+        permission: 'viewPrescriptions',
+      })
+      if (access.accessType !== 'owner') {
+        throw new HttpError(403, 'Only the family account owner can upload prescriptions')
+      }
       const store = await prisma.store.findUnique({ where: { id: body.storeId } })
       if (!store) throw new HttpError(404, 'Store not found')
       if (!req.file) throw new HttpError(400, 'Upload a photo')
@@ -360,8 +406,9 @@ prescriptionRouter.post('/', (req, res, next) => {
           created = await prisma.prescription.create({
             data: {
               number,
-              customerId: req.user!.id,
-              customerName: req.user!.name,
+              customerId: access.ownerId,
+              familyMemberId: access.familyMemberId,
+              customerName: access.member.displayName,
               storeId: body.storeId,
               uploadType: body.uploadType,
               medicineName,
@@ -400,7 +447,7 @@ prescriptionRouter.post('/', (req, res, next) => {
         },
       })
       await notifyCustomer({
-        customerId: req.user!.id,
+        customerId: access.ownerId,
         type: 'prescription',
         title: readable ? 'Request received' : 'Clearer photo needed',
         body: readable
@@ -425,6 +472,14 @@ prescriptionRouter.post('/:number/replace-image', (req, res, next) => {
         include: { store: true },
       })
       if (!existing) throw new HttpError(404, 'Request not found')
+      const access = await resolveFamilyAccess({
+        actorId: req.user!.id,
+        familyMemberId: existing.familyMemberId ?? undefined,
+        permission: 'viewPrescriptions',
+      })
+      if (access.accessType !== 'owner' || existing.customerId !== access.ownerId) {
+        throw new HttpError(403, 'Only the family account owner can replace prescription photos')
+      }
       if (existing.status !== 'needs_clearer_photo' && existing.status !== 'pending') {
         throw new HttpError(400, 'This request cannot be updated')
       }
@@ -434,7 +489,7 @@ prescriptionRouter.post('/:number/replace-image', (req, res, next) => {
       }
       const filePath = path.join(uploadDir, req.file.filename)
       // Always hash the saved file; never trust a client-supplied hash.
-      // Always replace OCR with text from this same upload request — never keep stale OCR from a prior photo.
+      // Always replace OCR with text from this same upload request â€” never keep stale OCR from a prior photo.
       const imageHash = hashFile(filePath)
       const scannedText = String(req.body.scannedText ?? '').trim()
       const detected = parseDetected(req.body.detectedDetails)
@@ -465,7 +520,7 @@ prescriptionRouter.post('/:number/replace-image', (req, res, next) => {
         },
       })
       await notifyCustomer({
-        customerId: req.user!.id,
+        customerId: access.ownerId,
         type: 'prescription',
         title: readable ? 'Photo received' : 'Photo still unclear',
         body: readable

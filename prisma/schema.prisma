@@ -253,6 +253,32 @@ enum AllergyMatchStatus {
   uncertain
 }
 
+enum CaregiverAccessStatus {
+  requested
+  approved
+  rejected
+  revoked
+}
+
+enum SubscriptionFrequency {
+  weekly
+  monthly
+}
+
+enum SubscriptionStatus {
+  active
+  paused
+  cancelled
+}
+
+enum RefillRequestStatus {
+  pending_approval
+  approved
+  rejected
+  ordered
+  cancelled
+}
+
 enum SafetyVerificationStatus {
   unverified
   verified
@@ -356,12 +382,19 @@ model User {
   interactionReviews        DrugInteraction[]          @relation("InteractionReviewer")
   productReviews            ProductReview[]            @relation("CustomerProductReviews")
   moderatedProductReviews   ProductReview[]            @relation("ModeratedProductReviews")
+  familyMembers             FamilyMember[]             @relation("FamilyMemberOwner")
+  caregiverAccessOwned      CaregiverAccess[]          @relation("CaregiverOwner")
+  caregiverAccessGranted    CaregiverAccess[]          @relation("CaregiverUser")
+  medicineSubscriptions     MedicineSubscription[]
+  subscriptionRefills       SubscriptionRefillRequest[]
 }
 
 model CheckoutGroup {
   id                   String              @id @default(cuid())
   customerId           String
   customer             User                @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  familyMemberId       String?
+  familyMember         FamilyMember?       @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
   idempotencyKey       String              @unique
   deliveryType         String
   paymentLabel         String
@@ -465,6 +498,7 @@ model CustomerAddress {
   phone                String  @default("")
   deliveryInstructions String  @default("")
   isDefault            Boolean @default(false)
+  subscriptions        MedicineSubscription[]
 
   @@index([customerId])
 }
@@ -972,6 +1006,7 @@ model Product {
   favorites         CustomerFavorite[]
   scanHistory       ScanHistory[]
   productReviews    ProductReview[]
+  subscriptionItems MedicineSubscriptionItem[]
 
   @@unique([storeId, sku])
   @@unique([storeId, barcode])
@@ -1017,6 +1052,8 @@ model CustomerAllergy {
   id             String             @id @default(cuid())
   customerId     String
   customer       User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  familyMemberId String?
+  familyMember   FamilyMember?      @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
   medicineId     String?
   medicine       Medicine?          @relation(fields: [medicineId], references: [id], onDelete: SetNull)
   genericName    String             @default("")
@@ -1035,22 +1072,37 @@ model CustomerAllergy {
 
 /// Medicines the customer currently takes (for interaction checks). Not auto-filled from every scan.
 model CustomerMedication {
-  id          String             @id @default(cuid())
-  customerId  String
-  customer    User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  medicineId  String?
-  medicine    Medicine?          @relation(fields: [medicineId], references: [id], onDelete: SetNull)
-  productId   String?
-  enteredName String
-  genericName String             @default("")
-  matchStatus AllergyMatchStatus @default(manual)
-  active      Boolean            @default(true)
-  createdAt   DateTime           @default(now())
-  updatedAt   DateTime           @updatedAt
+  id                String             @id @default(cuid())
+  customerId        String
+  customer          User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  familyMemberId    String?
+  familyMember      FamilyMember?      @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
+  medicineId        String?
+  medicine          Medicine?          @relation(fields: [medicineId], references: [id], onDelete: SetNull)
+  productId         String?
+  enteredName       String
+  genericName       String             @default("")
+  matchStatus       AllergyMatchStatus @default(manual)
+  active            Boolean            @default(true)
+  remainingQuantity Float              @default(0)
+  dailyUsage        Float              @default(1)
+  quantityUnit      String             @default("tablets")
+  dosage            String             @default("")
+  instructions      String             @default("")
+  purpose           String             @default("")
+  expiryDate        DateTime?
+  startDate         DateTime?
+  endDate           DateTime?
+  prescriber        String             @default("")
+  notes             String             @default("")
+  lowStockThreshold Float              @default(3)
+  lastTakenAt       DateTime?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
 
-  @@unique([customerId, medicineId, enteredName])
   @@index([customerId, active])
   @@index([medicineId])
+  @@index([familyMemberId])
 }
 
 /// Verified medical information linked to Medicine identity (not store Product stock).
@@ -1318,6 +1370,8 @@ model Order {
   number                           String                 @unique
   customerId                       String
   customer                         User                   @relation(fields: [customerId], references: [id])
+  familyMemberId                   String?
+  familyMember                     FamilyMember?          @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
   storeId                          String
   store                            Store                  @relation(fields: [storeId], references: [id])
   checkoutGroupId                  String?
@@ -1773,6 +1827,8 @@ model Prescription {
   number          String             @unique
   customerId      String
   customerName    String
+  familyMemberId  String?
+  familyMember    FamilyMember?      @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
   storeId         String
   store           Store              @relation(fields: [storeId], references: [id])
   /// medicine_packaging | prescription
@@ -1843,15 +1899,58 @@ model CustomerNotification {
 
 /// A person in a customer's family whose medicines and reminders the customer manages.
 model FamilyMember {
-  id         String   @id @default(cuid())
-  customerId String
-  name       String
-  relation   String   @default("")
-  birthYear  Int?
-  notes      String   @default("")
-  createdAt  DateTime @default(now())
+  id           String    @id @default(cuid())
+  ownerId      String
+  owner        User      @relation("FamilyMemberOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  displayName  String
+  relationship String    @default("other")
+  dateOfBirth  DateTime?
+  gender       String    @default("")
+  isSelf       Boolean   @default(false)
+  bloodGroup   String    @default("")
+  phone        String    @default("")
+  heightCm     Float?
+  weightKg     Float?
+  conditions   String    @default("")
+  emergencyName  String  @default("")
+  emergencyPhone String  @default("")
+  notes        String    @default("")
+  isActive     Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
-  @@index([customerId])
+  allergies      CustomerAllergy[]
+  medications    CustomerMedication[]
+  reminders      Reminder[]
+  prescriptions  Prescription[]
+  orders         Order[]
+  checkoutGroups CheckoutGroup[]
+
+  @@unique([id, ownerId])
+  @@index([ownerId, isActive])
+  @@index([ownerId, isSelf])
+}
+
+model CaregiverAccess {
+  id                String                @id @default(cuid())
+  ownerId           String
+  owner             User                  @relation("CaregiverOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  caregiverUserId   String
+  caregiver         User                  @relation("CaregiverUser", fields: [caregiverUserId], references: [id], onDelete: Cascade)
+  status            CaregiverAccessStatus @default(requested)
+  viewHealth        Boolean               @default(false)
+  manageMedications Boolean               @default(false)
+  manageReminders   Boolean               @default(false)
+  viewPrescriptions Boolean               @default(false)
+  requestedAt       DateTime              @default(now())
+  approvedAt        DateTime?
+  revokedAt         DateTime?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+
+  @@unique([ownerId, caregiverUserId])
+  @@index([caregiverUserId, status])
+  @@index([ownerId, status])
 }
 
 /**
@@ -1873,6 +1972,8 @@ model Reminder {
   id             String    @id @default(cuid())
   customerId     String?
   customerName   String
+  familyMemberId String?
+  familyMember   FamilyMember? @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
   medicine       String
   time           String
   frequency      String
@@ -2579,4 +2680,86 @@ model Referral {
   createdAt  DateTime @default(now())
 
   @@index([referrerId])
+}
+
+model MedicineSubscription {
+  id           String                  @id @default(cuid())
+  customerId   String
+  customer     User                    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  name         String                  @default("Medicine subscription")
+  frequency    SubscriptionFrequency
+  status       SubscriptionStatus      @default(active)
+  addressId    String?
+  address      CustomerAddress?        @relation(fields: [addressId], references: [id], onDelete: SetNull)
+  nextRefillAt DateTime
+  lastRefillAt DateTime?
+  pausedAt     DateTime?
+  cancelledAt  DateTime?
+  createdAt    DateTime                @default(now())
+  updatedAt    DateTime                @updatedAt
+  items        MedicineSubscriptionItem[]
+  refills      SubscriptionRefillRequest[]
+
+  @@index([customerId, status])
+  @@index([status, nextRefillAt])
+}
+
+model MedicineSubscriptionItem {
+  id             String                @id @default(cuid())
+  subscriptionId String
+  subscription   MedicineSubscription  @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  productId      String
+  product        Product               @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity       Int
+  createdAt      DateTime              @default(now())
+
+  @@unique([subscriptionId, productId])
+  @@index([productId])
+}
+
+model SubscriptionRefillRequest {
+  id              String                @id @default(cuid())
+  subscriptionId  String
+  subscription    MedicineSubscription  @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  customerId      String
+  customer        User                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  status          RefillRequestStatus   @default(pending_approval)
+  dueAt           DateTime
+  addressId       String?
+  itemsJson       Json
+  approvedAt      DateTime?
+  rejectedAt      DateTime?
+  orderedAt       DateTime?
+  orderNumber     String                @default("")
+  checkoutGroupId String                @default("")
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  @@index([customerId, status, createdAt])
+  @@index([subscriptionId, createdAt])
+}
+
+model StoreSubscription {
+  id        String   @id @default(cuid())
+  storeId   String
+  plan      String
+  price     Int      @default(0)
+  startDate DateTime
+  endDate   DateTime
+  paid      Boolean  @default(false)
+  maxStaff  Int      @default(2)
+  notes     String   @default("")
+  createdAt DateTime @default(now())
+
+  @@index([storeId])
+}
+
+model MedicineEquivalent {
+  id             String   @id @default(cuid())
+  medicineAId    String
+  medicineBId    String
+  pharmacistName String
+  createdAt      DateTime @default(now())
+
+  @@unique([medicineAId, medicineBId])
 }

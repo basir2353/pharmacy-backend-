@@ -1,4 +1,6 @@
-import 'dotenv/config'
+﻿import 'dotenv/config'
+
+const DEFAULT_JWT_SECRET = 'dev-only-hera-secret-change-me'
 
 function required(name: string, fallback?: string) {
   const value = process.env[name] ?? fallback
@@ -6,7 +8,9 @@ function required(name: string, fallback?: string) {
   return value
 }
 
-const isProd = process.env.NODE_ENV === 'production'
+const nodeEnv = process.env.NODE_ENV ?? 'development'
+const isProd = nodeEnv === 'production'
+
 const weakSecrets = new Set([
   'replace-with-a-long-random-string',
   'dev-only-hera-secret-change-me',
@@ -16,6 +20,7 @@ const weakSecrets = new Set([
 
 function resolveJwtSecret() {
   const value = process.env.JWT_SECRET
+
   if (isProd) {
     if (!value || weakSecrets.has(value) || value.length < 32) {
       throw new Error(
@@ -24,10 +29,12 @@ function resolveJwtSecret() {
     }
     return value
   }
-  return required('JWT_SECRET', 'dev-only-hera-secret-change-me')
+
+  return required('JWT_SECRET', DEFAULT_JWT_SECRET)
 }
 
 export const env = {
+  nodeEnv,
   databaseUrl: required('DATABASE_URL', 'postgresql://hera:hera@localhost:5436/hera'),
   jwtSecret: resolveJwtSecret(),
   port: Number(process.env.PORT ?? 4000),

@@ -1,4 +1,4 @@
-
+﻿
 import { Router } from 'express'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -43,6 +43,7 @@ import {
 } from '../services/deliveryProof.js'
 import {
   notifyCustomer,
+  notifyCustomersWithOpenOrders,
   notifyRiderInbox,
   revokeActionableRiderOrderNotifications,
 } from '../services/notifications.js'
@@ -850,7 +851,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'stock.edit',
-        detail: `${existing.name}: stock ${existing.stock} → ${patch.stock}`,
+                detail: `${existing.name}: stock ${existing.stock} -> ${patch.stock}`,
         meta: { sku: existing.sku, from: existing.stock, to: patch.stock },
       })
     }
@@ -859,7 +860,7 @@ adminRouter.patch('/products/:id', async (req, res, next) => {
         actorId: req.user!.id,
         storeId: existing.storeId,
         action: 'product.price',
-        detail: `${existing.name}: price ${oldPrice} → ${patch.price}`,
+                detail: `${existing.name}: price ${oldPrice} -> ${patch.price}`,
         meta: { sku: existing.sku, from: oldPrice, to: patch.price },
       })
     }
@@ -1939,7 +1940,7 @@ adminRouter.post('/riders', async (req, res, next) => {
     await prisma.notice
       .create({
         data: {
-          title: requireApproval ? 'Rider created — pending approval' : 'Rider created',
+          title: requireApproval ? 'Rider created â€” pending approval' : 'Rider created',
           body: requireApproval
             ? `${created.name} was added by admin and waits for approval before delivering.`
             : `${created.name} was added and approved for the assigned pharmacy.`,
@@ -2208,7 +2209,7 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     }
 
     // Same delivery-completion gates as the rider deliver path (env-driven).
-    // No undocumented admin bypass — incomplete OTP/POD must be completed first.
+    // No undocumented admin bypass â€” incomplete OTP/POD must be completed first.
     if (body.status === 'delivered' && order.deliveryType !== 'pickup') {
       assertOtpReadyForDelivery(order)
       const evidence = await countPodEvidence(order.id, order.lastDeliveryRetryAt)
@@ -2327,7 +2328,7 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
     await prisma.orderActivity.create({
       data: {
         orderId: order.id,
-        label: `Status â†’ ${body.status.replaceAll('_', ' ')}`,
+                label: `Status: ${body.status.replaceAll('_', ' ')}`,
         detail: body.cancelReason || body.refundReason || '',
         actor: req.user!.name,
       },
@@ -2365,6 +2366,23 @@ adminRouter.post('/orders/:number/status', async (req, res, next) => {
         action: 'order.refund',
         detail: `Refund ${body.refundAmount} on ${order.number}`,
         meta: { reason: body.refundReason ?? '' },
+      })
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'refund',
+        title: 'Refund update',
+        body: `A refund was recorded for ${order.number}. Open the order for details.`,
+        data: { orderNumber: order.number, kind: 'refund', status: 'refunded' },
+      })
+    }
+
+    if (markCodCollected) {
+      await notifyCustomer({
+        customerId: order.customerId,
+        type: 'payment',
+        title: 'Payment recorded',
+        body: `Payment for ${order.number} was recorded.`,
+        data: { orderNumber: order.number, status: 'paid', kind: 'cod_collected' },
       })
     }
 
@@ -2532,7 +2550,7 @@ adminRouter.post('/orders/:number/assign-rider', async (req, res, next) => {
       userId: rider.userId,
       type: 'order',
       title: previousRiderId ? 'Order reassigned to you' : 'New delivery order',
-      body: `${order.number} at ${order.store.name} — confirm, pick up the medicine, then deliver to the customer.`,
+      body: `${order.number} at ${order.store.name} â€” confirm, pick up the medicine, then deliver to the customer.`,
       data: {
         orderNumber: order.number,
         storeId: order.storeId,
@@ -2719,7 +2737,7 @@ adminRouter.get('/delivery-exceptions', async (req, res, next) => {
           storeId: row.order.storeId,
           riderId: row.order.riderId,
           reportedRiderId: parsed.reportedRiderId,
-          riderName: row.actor || row.order.rider?.name || '—',
+          riderName: row.actor || row.order.rider?.name || 'â€”',
           customerName: row.order.customer.name,
           customerPhone: row.order.customer.phone,
           addressLine: row.order.addressLine,
@@ -3235,7 +3253,7 @@ adminRouter.post('/cod/submissions/:id/reconcile', async (req, res, next) => {
       actorId: req.user!.id,
       storeId: submission.storeId,
       action: 'cod.reconcile',
-      detail: `${result.reference} · ${result.status}`,
+      detail: `${result.reference} Â· ${result.status}`,
       meta: {
         submissionId: result.id,
         discrepancy: result.discrepancy,
@@ -3587,7 +3605,7 @@ adminRouter.post('/prescriptions/:number/decision', async (req, res, next) => {
       actorId: req.user!.id,
       storeId: prescription.storeId,
       action: 'prescription.review',
-      detail: `${updated.number} â†’ ${body.status}`,
+      detail: `${updated.number} ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ ${body.status}`,
       meta: { verifiedCount: enrichedItems.length },
     })
     if (body.status === 'dispensed') {
@@ -3693,7 +3711,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       ) {
         throw new HttpError(
           400,
-          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or omitted',
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or omitted',
         )
       }
     }
@@ -3708,25 +3726,43 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
     const status = body.status ?? 'draft'
 
     const deliveryFees = [
-      {
-        type: 'standard',
-        label: 'Standard',
-        fee: body.standardDelivery ?? 3.5,
-        eta: 60,
-      },
-      {
-        type: 'express',
-        label: 'Express',
-        fee: body.expressDelivery ?? 6.5,
-        eta: 30,
-      },
+      { type: 'standard', label: 'Standard', fee: 100, eta: 30 },
+      { type: 'express', label: 'Express', fee: 150, eta: 20 },
+      { type: 'pickup', label: 'Pickup', fee: 0, eta: 20 },
+    ]
+
+    const deliveryChargeRules = [
+      ...[
+        { min: 0, max: 3, standard: 100, express: 150 },
+        { min: 3, max: 5, standard: 150, express: 200 },
+        { min: 5, max: 10, standard: 200, express: 250 },
+        { min: 10, max: 15, standard: 250, express: 300 },
+        { min: 15, max: 30.01, standard: 300, express: 350 },
+      ].flatMap((tier) => [
+        {
+          type: 'standard',
+          label: `Standard delivery (${tier.min}-${tier.max} km)`,
+          amount: tier.standard,
+          minDistanceKm: tier.min,
+          maxDistanceKm: tier.max,
+        },
+        {
+          type: 'express',
+          label: `Express delivery (${tier.min}-${tier.max} km)`,
+          amount: tier.express,
+          minDistanceKm: tier.min,
+          maxDistanceKm: tier.max,
+        },
+      ]),
       {
         type: 'pickup',
-        label: 'Pickup',
-        fee: 0,
-        eta: 20,
+        label: 'Store pickup',
+        amount: 0,
+        minDistanceKm: null,
+        maxDistanceKm: null,
       },
     ]
+
 
     const storeId = await prisma.$transaction(async (tx) => {
       const store = await tx.store.create({
@@ -3737,7 +3773,6 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
         city: body.city ?? '',
         country: body.country?.trim() || 'Pakistan',
         deliveryCities: body.deliveryCities ?? [],
-        maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? null,
         openUntil: body.openUntil,
         phone: body.phone ?? '',
         pharmacist: body.pharmacist ?? '',
@@ -3751,6 +3786,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           weeklyHours: body.weeklyHours ?? {},
           mapLat: body.mapLat,
           mapLng: body.mapLng,
+          maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? 30,
         },
       })
 
@@ -3765,16 +3801,15 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       })
 
       await tx.chargeRule.createMany({
-        data: deliveryFees.map((item) => ({
+        data: deliveryChargeRules.map((item) => ({
           storeId: store.id,
           kind: 'DELIVERY' as const,
-          label: `${item.label} delivery`.replace(
-            'Pickup delivery',
-            'Store pickup',
-          ),
+          label: item.label,
           mode: 'FIXED' as const,
-          amount: dec(item.fee),
+          amount: dec(item.amount),
           deliveryType: item.type,
+          minDistanceKm: item.minDistanceKm,
+          maxDistanceKm: item.maxDistanceKm,
           active: true,
         })),
       })
@@ -3787,7 +3822,7 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           available: true,
           fee: dec(item.fee),
           etaMinutes: item.eta,
-          // Empty until Admin configures served cities/areas — never imply nationwide.
+          // Empty until Admin configures served cities/areas â€” never imply nationwide.
           deliveryArea: '',
         })),
       })
@@ -3852,6 +3887,14 @@ adminRouter.delete('/pharmacies/:id', async (req, res, next) => {
       detail: `Archived ${store.code}`,
     })
 
+    await notifyCustomersWithOpenOrders({
+      storeId: store.id,
+      type: 'store',
+      title: 'Pharmacy update',
+      body: `${store.name} is no longer accepting orders. Open Hera if you have an active order with this pharmacy.`,
+      data: { kind: 'store_archived', storeId: store.id, dedupeKey: `store_archived:${store.id}` },
+    })
+
     res.status(204).end()
   } catch (error) {
     next(error)
@@ -3874,6 +3917,26 @@ adminRouter.post('/pharmacies/:id/open', async (req, res, next) => {
         ? { isOpen: true, acceptingOrders: true }
         : { isOpen: false, acceptingOrders: false },
     })
+
+    const store = await prisma.store.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, name: true },
+    })
+    if (store) {
+      await notifyCustomersWithOpenOrders({
+        storeId: store.id,
+        type: 'store',
+        title: isOpen ? 'Pharmacy reopened' : 'Pharmacy paused',
+        body: isOpen
+          ? `${store.name} is accepting orders again.`
+          : `${store.name} paused new orders. Open Hera if you have an active order with this pharmacy.`,
+        data: {
+          kind: isOpen ? 'store_opened' : 'store_paused',
+          storeId: store.id,
+          dedupeKey: `store_open:${store.id}:${isOpen ? '1' : '0'}`,
+        },
+      })
+    }
 
     res.status(204).end()
   } catch (error) {
@@ -3991,7 +4054,7 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       ) {
         throw new HttpError(
           400,
-          'Map pin must be inside Pakistan (lat 23.6–37.2, lng 60.85–77.15), or cleared',
+          'Map pin must be inside Pakistan (lat 23.6â€“37.2, lng 60.85â€“77.15), or cleared',
         )
       }
     }
@@ -4119,6 +4182,28 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         managerUserId: body.managerUserId ?? null,
       },
     })
+
+    const hoursChanged =
+      body.isOpen != null ||
+      body.acceptingOrders != null ||
+      body.status != null ||
+      body.openUntil != null
+    if (hoursChanged) {
+      const paused = updated.isOpen === false || updated.acceptingOrders === false
+      await notifyCustomersWithOpenOrders({
+        storeId: updated.id,
+        type: 'store',
+        title: paused ? 'Pharmacy hours update' : 'Pharmacy update',
+        body: paused
+          ? `${updated.name} is not accepting orders right now. Open Hera if you have an active order.`
+          : `${updated.name} updated its pharmacy hours or availability.`,
+        data: {
+          kind: 'store_update',
+          storeId: updated.id,
+          dedupeKey: `store_update:${updated.id}:${paused ? 'paused' : 'open'}`,
+        },
+      })
+    }
 
     res.status(204).end()
   } catch (error) {
@@ -4488,7 +4573,7 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 
     const currentConfig = normalizeMobileConfig(existing?.mobileConfig, existing?.currency)
     const incoming = body.config as Record<string, unknown>
-    // Currency is owned only by PUT /admin/currency — never overwrite it from Mobile App saves.
+    // Currency is owned only by PUT /admin/currency â€” never overwrite it from Mobile App saves.
     const systemCurrency = normalizeCurrencyCode(existing?.currency)
 
     const incomingTracking =
@@ -4701,7 +4786,7 @@ adminRouter.post('/care/redeem', async (req, res, next) => {
       where: { id: 'default' },
       data: { carePoints: { decrement: points }, rewardValue: Math.max(0, setting.rewardValue - 25) },
     })
-    await prisma.careEvent.create({ data: { title: 'Redeemed · refill reminder batch', dateLabel: 'Today', points: -points } })
+    await prisma.careEvent.create({ data: { title: 'Redeemed - refill reminder batch', dateLabel: 'Today', points: -points } })
     res.status(204).end()
   } catch (error) {
     next(zodFail(error))
@@ -4897,3 +4982,5 @@ adminRouter.post('/payouts', async (req, res, next) => {
     next(zodFail(error))
   }
 })
+
+

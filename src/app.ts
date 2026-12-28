@@ -1,3 +1,9 @@
+import { rewardsRouter } from './routes/rewards.js'
+import { compareRouter } from './routes/compare.js'
+import { adminErpRouter } from './routes/adminErp.js'
+import { adminMedSubsRouter } from './routes/adminMedSubs.js'
+import { adminCabinetRouter } from './routes/adminCabinet.js'
+import { adminFamilyRouter } from './routes/adminFamily.js'
 import cors from 'cors'
 import express from 'express'
 import helmet from 'helmet'
@@ -19,6 +25,7 @@ import { importRouter } from './routes/import.js'
 import { notificationRouter } from './routes/notifications.js'
 import { prescriptionRouter } from './routes/prescriptions.js'
 import { reminderRouter } from './routes/reminders.js'
+import { subscriptionRouter } from './routes/subscriptions.js'
 import { reportRouter } from './routes/reports.js'
 import { reviewsRouter } from './routes/reviews.js'
 import { adminReviewsRouter } from './routes/adminReviews.js'
@@ -53,8 +60,10 @@ import {
 import { customerSafetyRouter } from './routes/customerSafety.js'
 import { adminSafetyRouter } from './routes/adminSafety.js'
 import { env } from './env.js'
+
 export function createApp() {
   const app = express()
+
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }))
   app.use(
     cors({
@@ -69,14 +78,14 @@ export function createApp() {
     }),
   )
   app.use(express.json({ limit: '1mb' }))
-  // Prescription photos and rider ID/license docs are private — authenticated download routes only.
+
+  // Private files must only be served through authenticated download routes.
   app.use('/uploads/prescriptions', (_req, res) => {
     res.status(403).json({ message: 'Prescription images require an authenticated download route' })
   })
   app.use('/uploads/riders', (_req, res) => {
     res.status(403).json({ message: 'Rider documents require an authenticated download route' })
   })
-  // Delivery proofs live under private/ and are only streamed via authenticated routes.
   app.use('/uploads/delivery-proofs', (_req, res) => {
     res.status(403).json({ message: 'Delivery proofs require an authenticated download route' })
   })
@@ -85,10 +94,6 @@ export function createApp() {
   })
   app.use('/uploads/reviews', (_req, res) => {
     res.status(403).json({ message: 'Review photos require an authorized review photo route' })
-  })
-  // Delivery proofs live under private/ and are only streamed via authenticated routes.
-  app.use('/uploads/delivery-proofs', (_req, res) => {
-    res.status(403).json({ message: 'Delivery proofs require an authenticated download route' })
   })
   app.use('/uploads', express.static(path.resolve('uploads'), { index: false, dotfiles: 'deny' }))
 
@@ -101,11 +106,12 @@ export function createApp() {
       health: '/health',
     })
   })
-  
+
   // Health check
   app.get('/health', (_req, res) => {
     res.json({ ok: true })
   })
+
   app.use('/system', systemRouter)
   app.use('/auth', authRouter)
   app.use('/catalog', catalogRouter)
@@ -113,6 +119,13 @@ export function createApp() {
   app.use('/medicine-reports', medicineReportsCustomerRouter)
   app.use('/scanner-assistance', scannerAssistanceCustomerRouter)
   app.use('/safety', customerSafetyRouter)
+  app.use('/admin/family', adminFamilyRouter)
+  app.use('/admin/erp-subscriptions', adminErpRouter)
+  app.use('/admin/medicine-subscriptions', adminMedSubsRouter)
+  app.use('/admin/cabinet', adminCabinetRouter)
+  app.use('/compare', compareRouter)
+  app.use('/rewards', rewardsRouter)
+  app.use('/family', familyRouter)
   app.use('/admin/pending-medicines', pendingMedicinesRouter)
   app.use('/admin/medicine-reports', medicineReportsAdminRouter)
   app.use('/admin/scanner-assistance', scannerAssistanceAdminRouter)
@@ -124,12 +137,14 @@ export function createApp() {
   app.use('/complaints', customerComplaintRouter)
   app.use('/messages', pharmacistChatRouter)
   app.use('/ai', aiRouter)
+
   app.use('/admin/orders', adminOrderRouter)
   app.use('/admin/payments', adminPaymentRouter)
   app.use('/addresses', addressRouter)
   app.use('/favorites', favoritesRouter)
   app.use('/reminders', reminderRouter)
   app.use('/family', familyRouter)
+  app.use('/subscriptions', subscriptionRouter)
   app.use('/prescriptions', prescriptionRouter)
   app.use('/notifications', notificationRouter)
   app.use('/rider', riderRouter)
@@ -153,6 +168,11 @@ export function createApp() {
   app.use('/loyalty', customerLoyaltyRouter)
   app.use('/admin', teamRouter)
   app.use('/admin', adminRouter)
+
+  app.use((_req, res) => {
+    res.status(404).json({ message: 'Not found' })
+  })
   app.use(errorHandler)
+
   return app
 }

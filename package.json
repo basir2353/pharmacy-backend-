@@ -20,6 +20,7 @@
     "test:pickup-verify": "tsx --test src/services/pickupVerify.test.ts src/routes/rider.pickup.verify.integration.test.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
+    "build": "tsc",
     "db:setup": "prisma db push && tsx prisma/seed.ts"
   },
   "prisma": {
@@ -30,14 +31,14 @@
     "@prisma/client": "^6.16.2",
     "bcryptjs": "^3.0.2",
     "cors": "^2.8.5",
-    "dotenv": "^17.2.2",
+    "dotenv": "^17.4.2",
     "exceljs": "^4.4.0",
     "express": "^5.1.0",
     "firebase-admin": "^13.10.0",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.0.2",
-    "nodemailer": "^10.6.4",
+    "nodemailer": "^10.6.10",
     "tesseract.js": "^5.1.1",
     "zod": "^3.25.76"
   },
