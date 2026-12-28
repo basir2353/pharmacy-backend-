@@ -143,7 +143,6 @@ export function createApp() {
   app.use('/addresses', addressRouter)
   app.use('/favorites', favoritesRouter)
   app.use('/reminders', reminderRouter)
-  app.use('/family', familyRouter)
   app.use('/subscriptions', subscriptionRouter)
   app.use('/prescriptions', prescriptionRouter)
   app.use('/notifications', notificationRouter)

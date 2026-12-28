@@ -6,12 +6,14 @@ export const RIDER_LOCATION_FRESH_MS = 90_000
 export type RiderFreshness = 'fresh' | 'stale' | 'unavailable'
 
 export function classifyRiderLocation(rider: {
+  lastLat?: number | null
+  lastLng?: number | null
   lastLatitude?: number | null
   lastLongitude?: number | null
   lastLocationAt?: Date | null
 } | null | undefined, now = Date.now()) {
-  const latitude = rider?.lastLatitude ?? null
-  const longitude = rider?.lastLongitude ?? null
+  const latitude = rider?.lastLat ?? rider?.lastLatitude ?? null
+  const longitude = rider?.lastLng ?? rider?.lastLongitude ?? null
   const recordedAt = rider?.lastLocationAt ?? null
   const hasCoords =
     latitude != null &&
@@ -54,7 +56,7 @@ export function mapOrderTrackingPayload(order: {
   store: Pick<Store, 'id' | 'name' | 'address' | 'mapLat' | 'mapLng'>
   rider?: (Pick<
     Rider,
-    'id' | 'name' | 'phone' | 'vehicle' | 'lastLatitude' | 'lastLongitude' | 'lastLocationAt'
+    'id' | 'name' | 'phone' | 'vehicle' | 'lastLat' | 'lastLng' | 'lastLocationAt'
   > & { user?: { profilePhoto?: string | null } | null }) | null
   activities?: Array<Pick<OrderActivity, 'id' | 'label' | 'detail' | 'createdAt'>>
 }) {

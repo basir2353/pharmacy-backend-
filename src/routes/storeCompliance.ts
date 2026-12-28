@@ -96,7 +96,7 @@ async function loadStore(id: string) {
 
 function mapStore(store: Awaited<ReturnType<typeof loadStore>>) {
   const uploadedKinds = new Set(store.documents.map((doc) => doc.kind))
-  const missingRequired = kindKeys
+  const missingRequired: string[] = kindKeys
     .filter((kind) => DOCUMENT_KINDS[kind].required && !uploadedKinds.has(kind))
     .map((kind) => DOCUMENT_KINDS[kind].label)
   if (!store.licenseNumber) missingRequired.push('Licence number')
