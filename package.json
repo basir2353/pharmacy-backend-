@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
+    "postinstall": "prisma generate",
+    "release": "prisma migrate deploy",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/domain/charges.test.ts src/services/storeReviews.test.ts src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/services/orderStatus.test.ts src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/scanMatching.test.ts src/services/cod.test.ts",
     "test:scan": "tsx --test src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/scanMatching.test.ts src/services/scannerAdminService.test.ts src/services/medicineSafety.test.ts src/services/offlineSync.test.ts",

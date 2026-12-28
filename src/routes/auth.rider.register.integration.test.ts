@@ -76,6 +76,19 @@ after(async () => {
   await prisma.$disconnect()
 })
 
+test('rider apply-stores lists pharmacies for registration', async () => {
+  const applyRes = await fetch(`${baseUrl}/auth/rider/apply-stores`)
+  const applyBody = (await applyRes.json()) as { stores?: Array<{ id: string; name: string }> }
+  assert.equal(applyRes.status, 200, JSON.stringify(applyBody))
+  assert.ok(Array.isArray(applyBody.stores))
+  assert.ok(applyBody.stores!.some((store) => store.id === storeId))
+
+  const legacyRes = await fetch(`${baseUrl}/auth/rider/stores`)
+  const legacyBody = (await legacyRes.json()) as { stores?: Array<{ id: string }> }
+  assert.equal(legacyRes.status, 200, JSON.stringify(legacyBody))
+  assert.ok(legacyBody.stores!.some((store) => store.id === storeId))
+})
+
 test('rider register rejects missing vehicle document', async () => {
   const form = new FormData()
   form.append('name', 'No Vehicle Rider')

@@ -881,8 +881,17 @@ authRouter.patch('/me', requireAuth, async (req, res, next) => {
  * Do not require acceptingOrders: registration preference is broader than live checkout.
  */
 async function listRiderApplyStores() {
-  return prisma.store.findMany({
+  const active = await prisma.store.findMany({
     where: { status: 'active' },
+    select: { id: true, name: true, address: true, city: true },
+    orderBy: [{ city: 'asc' }, { name: 'asc' }],
+  })
+  if (active.length) return active
+
+  // Live databases can lag admin activations. Keep registration usable when
+  // pharmacies exist but none are marked active yet.
+  return prisma.store.findMany({
+    where: { status: { not: 'archived' } },
     select: { id: true, name: true, address: true, city: true },
     orderBy: [{ city: 'asc' }, { name: 'asc' }],
   })
@@ -947,7 +956,7 @@ authRouter.post(
       if (!licenseDoc) throw new HttpError(400, 'Upload your driving license')
 
       const preferredStore = await prisma.store.findFirst({
-        where: { id: body.preferredStoreId, status: 'active' },
+        where: { id: body.preferredStoreId, status: { not: 'archived' } },
       })
       if (!preferredStore) throw new HttpError(400, 'Preferred pharmacy was not found')
 
