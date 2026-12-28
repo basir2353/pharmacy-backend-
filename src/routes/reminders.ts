@@ -23,6 +23,8 @@ function mapReminder(item: {
   productId: string | null
   orderNumber: string | null
   snoozedUntil: Date | null
+  memberId?: string | null
+  memberName?: string
   kind?: string
   intervalDays?: number
   nextFireAt?: Date | null
@@ -37,6 +39,8 @@ function mapReminder(item: {
     adherence: item.adherence,
     productId: item.productId,
     orderNumber: item.orderNumber,
+    memberId: item.memberId ?? null,
+    memberName: item.memberName ?? '',
     snoozedUntil: item.snoozedUntil?.toISOString() ?? null,
     kind: item.kind ?? 'dose',
     intervalDays: item.intervalDays ?? 0,
@@ -112,8 +116,14 @@ reminderRouter.post('/', async (req, res, next) => {
         frequency: z.string().trim().min(1).max(80),
         productId: z.string().optional(),
         orderNumber: z.string().optional(),
+        memberId: z.string().optional(),
       })
       .parse(req.body)
+    // A reminder can be set for a family member, but only one that belongs to this customer.
+    const member = body.memberId
+      ? await prisma.familyMember.findFirst({ where: { id: body.memberId, customerId: req.user!.id } })
+      : null
+    if (body.memberId && !member) throw new HttpError(404, 'Family member not found')
     const created = await prisma.reminder.create({
       data: {
         customerId: req.user!.id,
@@ -123,6 +133,8 @@ reminderRouter.post('/', async (req, res, next) => {
         frequency: body.frequency,
         productId: body.productId || null,
         orderNumber: body.orderNumber || null,
+        memberId: member?.id ?? null,
+        memberName: member?.name ?? '',
         enabled: true,
         kind: 'dose',
       },

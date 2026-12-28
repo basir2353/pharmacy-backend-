@@ -644,6 +644,8 @@ export function mapOrderDetail(order: {
   number: string
   status: string
   paymentStatus?: string
+  refundAmount?: Prisma.Decimal | number | null
+  refundReason?: string | null
   checkoutGroupId?: string | null
   total: Prisma.Decimal
   discount: Prisma.Decimal
@@ -790,6 +792,8 @@ export function mapOrderDetail(order: {
     status: order.status,
     paymentStatus:
       order.paymentStatus ?? (isCodPaymentLabel(order.paymentLabel) ? 'unpaid' : 'paid'),
+    refundAmount: order.refundAmount == null ? 0 : money(order.refundAmount),
+    refundReason: order.refundReason ?? '',
     checkoutGroupId: order.checkoutGroupId ?? null,
     total: money(order.total),
     discount: money(order.discount),

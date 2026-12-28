@@ -449,6 +449,8 @@ customerOrderRouter.get('/mine', async (req, res) => {
       total: money(order.total),
       status: order.status,
       paymentStatus: order.paymentStatus,
+      refundAmount: money(order.refundAmount),
+      refundReason: order.refundReason,
       checkoutGroupId: order.checkoutGroupId,
       storeName: order.store.name,
       deliveryType: order.deliveryType,

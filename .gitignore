@@ -9,6 +9,7 @@ uploads/**/*
 
 private/
 private-backups/
+private-uploads/
 eng.traineddata
 tmp-*.mjs
 *.out.json
@@ -20,4 +21,3 @@ tmp-*.mjs
 *service-account*.json
 firebase-service-account.json
 **/secrets/
-

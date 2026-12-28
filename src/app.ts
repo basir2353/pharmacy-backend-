@@ -28,6 +28,14 @@ import { adminRiderDutyRouter } from './routes/adminRiderDuty.js'
 import { teamRouter } from './routes/team.js'
 import { stockRouter } from './routes/stock.js'
 import { purchasingRouter } from './routes/purchasing.js'
+import { operationsRouter } from './routes/operations.js'
+import { payoutsRouter } from './routes/payouts.js'
+import { storeComplianceRouter } from './routes/storeCompliance.js'
+import { familyRouter } from './routes/family.js'
+import { adminLoyaltyRouter, customerLoyaltyRouter } from './routes/loyalty.js'
+import { prescriptionQuoteRouter } from './routes/prescriptionQuotes.js'
+import { analyticsRouter } from './routes/analytics.js'
+import { customerComplaintRouter } from './routes/customerComplaints.js'
 import { adminPaymentRouter, paymentRouter } from './routes/payments.js'
 import { pharmacistChatRouter } from './routes/pharmacistChat.js'
 import { aiRouter } from './routes/ai.js'
@@ -78,6 +86,10 @@ export function createApp() {
   app.use('/uploads/reviews', (_req, res) => {
     res.status(403).json({ message: 'Review photos require an authorized review photo route' })
   })
+  // Delivery proofs live under private/ and are only streamed via authenticated routes.
+  app.use('/uploads/delivery-proofs', (_req, res) => {
+    res.status(403).json({ message: 'Delivery proofs require an authenticated download route' })
+  })
   app.use('/uploads', express.static(path.resolve('uploads'), { index: false, dotfiles: 'deny' }))
 
   // Root route
@@ -109,6 +121,7 @@ export function createApp() {
   app.use('/payments', paymentRouter)
   app.use('/reviews', reviewsRouter)
   app.use('/admin/reviews', adminReviewsRouter)
+  app.use('/complaints', customerComplaintRouter)
   app.use('/messages', pharmacistChatRouter)
   app.use('/ai', aiRouter)
   app.use('/admin/orders', adminOrderRouter)
@@ -116,6 +129,7 @@ export function createApp() {
   app.use('/addresses', addressRouter)
   app.use('/favorites', favoritesRouter)
   app.use('/reminders', reminderRouter)
+  app.use('/family', familyRouter)
   app.use('/prescriptions', prescriptionRouter)
   app.use('/notifications', notificationRouter)
   app.use('/rider', riderRouter)
@@ -130,6 +144,13 @@ export function createApp() {
   app.use('/admin/erp/khata', khataRouter)
   app.use('/admin/erp/intelligence', intelligenceRouter)
   app.use('/admin/erp', erpPhase2Router)
+  app.use('/admin/operations', operationsRouter)
+  app.use('/admin/payouts', payoutsRouter)
+  app.use('/admin/store-compliance', storeComplianceRouter)
+  app.use('/admin/loyalty', adminLoyaltyRouter)
+  app.use('/admin/prescription-quotes', prescriptionQuoteRouter)
+  app.use('/admin/analytics', analyticsRouter)
+  app.use('/loyalty', customerLoyaltyRouter)
   app.use('/admin', teamRouter)
   app.use('/admin', adminRouter)
   app.use(errorHandler)

@@ -98,6 +98,11 @@ function mapPrescription(item: {
   storeId: string
   submittedAt: Date
   updatedAt: Date
+  quoteItems?: unknown
+  quoteTotal?: unknown
+  quoteStatus?: string
+  quoteNote?: string
+  quoteSentAt?: Date | null
   store?: { name: string; address: string }
 }) {
   const detected =
@@ -127,6 +132,13 @@ function mapPrescription(item: {
     storeAddress: item.store?.address ?? '',
     submittedAt: item.submittedAt.toISOString(),
     updatedAt: item.updatedAt.toISOString(),
+    quote: {
+      status: item.quoteStatus ?? 'none',
+      items: Array.isArray(item.quoteItems) ? item.quoteItems : [],
+      total: item.quoteTotal == null ? null : Number(item.quoteTotal),
+      note: item.quoteNote ?? '',
+      sentAt: item.quoteSentAt?.toISOString() ?? null,
+    },
   }
 }
 
@@ -233,6 +245,40 @@ prescriptionRouter.get('/:number/image', async (req, res, next) => {
     sendPrivateFile(res, absolute, `${item.number}.jpg`)
   } catch (error) {
     next(error)
+  }
+})
+
+/** The customer accepts or rejects the pharmacist's quote. */
+prescriptionRouter.post('/:number/quote/respond', async (req, res, next) => {
+  try {
+    const { accept } = z.object({ accept: z.boolean() }).parse(req.body)
+    const item = await prisma.prescription.findFirst({
+      where: { number: String(req.params.number), customerId: req.user!.id },
+    })
+    if (!item) throw new HttpError(404, 'Prescription not found')
+    if (item.quoteStatus !== 'sent') throw new HttpError(409, 'There is no quote waiting for your answer')
+
+    const updated = await prisma.prescription.update({
+      where: { number: item.number },
+      data: {
+        quoteStatus: accept ? 'accepted' : 'rejected',
+        quoteRespondedAt: new Date(),
+        // A rejected quote sends the request back to the pharmacist
+        ...(accept ? {} : { status: 'pending' }),
+      },
+      include: { store: true },
+    })
+    await prisma.notice.create({
+      data: {
+        title: accept ? 'Quote accepted' : 'Quote rejected',
+        body: `${item.customerName} ${accept ? 'accepted' : 'rejected'} the quote for ${item.number}.`,
+        at: 'Just now',
+        page: 'prescriptions',
+      },
+    }).catch(() => undefined)
+    res.json({ prescription: mapPrescription(updated) })
+  } catch (error) {
+    next(error instanceof z.ZodError ? new HttpError(400, 'Send accept as true or false') : error)
   }
 })
 
@@ -388,7 +434,7 @@ prescriptionRouter.post('/:number/replace-image', (req, res, next) => {
       }
       const filePath = path.join(uploadDir, req.file.filename)
       // Always hash the saved file; never trust a client-supplied hash.
-      // Always replace OCR with text from this same upload request â€” never keep stale OCR from a prior photo.
+      // Always replace OCR with text from this same upload request — never keep stale OCR from a prior photo.
       const imageHash = hashFile(filePath)
       const scannedText = String(req.body.scannedText ?? '').trim()
       const detected = parseDetected(req.body.detectedDetails)
