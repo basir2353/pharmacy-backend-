@@ -36,8 +36,28 @@ export function readSmtpConfig(): SmtpConfig | null {
   return { host, port, user, pass, from }
 }
 
+/** Brevo HTTPS API (works where outbound SMTP is blocked). Takes priority over SMTP. */
+function readBrevoConfig() {
+  const apiKey = (process.env.BREVO_API_KEY || '').trim()
+  const from = (process.env.MAIL_FROM || '').trim()
+  if (!apiKey || !from) return null
+  const name = (process.env.MAIL_FROM_NAME || 'Hera Pharmacy').trim()
+  return { apiKey, from, name }
+}
+
+async function brevoRequest(apiKey: string, path: string, body?: unknown) {
+  const res = await fetch(`https://api.brevo.com/v3${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'api-key': apiKey, accept: 'application/json', 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!res.ok) throw new Error(`Brevo ${res.status}: ${await res.text()}`)
+  return (await res.json()) as { messageId?: string }
+}
+
 export function smtpConfigured() {
-  return isSmtpMockMode() || Boolean(readSmtpConfig())
+  return isSmtpMockMode() || Boolean(readBrevoConfig()) || Boolean(readSmtpConfig())
 }
 
 let cachedTransporter: Transporter | null = null
@@ -63,6 +83,24 @@ function getTransporter(config: SmtpConfig): Transporter {
 export async function verifySmtpConnection() {
   if (isSmtpMockMode()) {
     return { ok: true as const, mode: 'mock' as const, message: 'SMTP mock mode is active' }
+  }
+  const brevo = readBrevoConfig()
+  if (brevo) {
+    try {
+      // Transactional-only keys may not read /account, so check a transactional endpoint.
+      await brevoRequest(brevo.apiKey, '/smtp/statistics/aggregatedReport')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Brevo connection failed'
+      throw new HttpError(502, `Email API connection failed: ${message}`, 'SMTP_CONNECTION_FAILED')
+    }
+    return {
+      ok: true as const,
+      mode: 'live' as const,
+      message: `Connected to Brevo API, sending as ${brevo.from}`,
+      host: 'api.brevo.com',
+      port: 443,
+      user: brevo.from,
+    }
   }
   const config = readSmtpConfig()
   if (!config) {
@@ -110,6 +148,24 @@ export async function sendMail(input: {
     return { messageId: `mock-${Date.now()}`, accepted: [to] as string[] }
   }
 
+  const brevo = readBrevoConfig()
+  if (brevo) {
+    try {
+      const data = await brevoRequest(brevo.apiKey, '/smtp/email', {
+        sender: { name: brevo.name, email: brevo.from },
+        to: [{ email: to }],
+        subject: input.subject,
+        textContent: input.text,
+        htmlContent: input.html,
+      })
+      return { messageId: String(data.messageId || ''), accepted: [to] as string[] }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Email send failed'
+      console.error('[mail]', message)
+      throw new HttpError(502, `Email sending failed: ${message}`, 'SMTP_SEND_FAILED')
+    }
+  }
+
   const config = readSmtpConfig()
   if (!config) {
     throw new HttpError(
@@ -152,13 +208,13 @@ export async function sendAdminTestEmail(to: string) {
   await verifySmtpConnection()
   const result = await sendMail({
     to: target,
-    subject: 'Hera Pharmacy — SMTP test',
-    text: 'This is a test email from the Hera Pharmacy admin portal. SMTP is working.',
+    subject: 'Hera Pharmacy - email test',
+    text: 'This is a test email from the Hera Pharmacy admin portal. Email delivery is working.',
     html: `
       <div style="font-family:Segoe UI,Arial,sans-serif;line-height:1.5;color:#0f172a">
         <h2 style="margin:0 0 12px">Hera Pharmacy</h2>
         <p>This is a test email from the admin portal.</p>
-        <p style="color:#64748b;font-size:13px">If you received this, Gmail SMTP is configured correctly.</p>
+        <p style="color:#64748b;font-size:13px">If you received this, email delivery is configured correctly.</p>
       </div>
     `,
   })
