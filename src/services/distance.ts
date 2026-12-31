@@ -1,10 +1,49 @@
 import { HttpError } from '../lib/http.js'
+import {
+  createConcurrencyLimiter,
+  createInFlightDeduplicator,
+  createTtlCache,
+} from './asyncUtils.js'
 
 const EARTH_RADIUS_KM = 6371
 const ROAD_FACTOR = 1.25
+const ROUTING_TIMEOUT_MS = 5000
+const OSRM_MAX_CONCURRENT = 4
+const ROUTE_CACHE_TTL_MS = 10 * 60 * 1000
+const ROUTE_CACHE_MAX_ENTRIES = 500
+
+const routeCache = createTtlCache<number>({
+  maxEntries: ROUTE_CACHE_MAX_ENTRIES,
+  ttlMs: ROUTE_CACHE_TTL_MS,
+})
+const inFlightRoutes = createInFlightDeduplicator<number>()
+const osrmLimiter = createConcurrencyLimiter(OSRM_MAX_CONCURRENT)
 
 function toRad(deg: number) {
   return (deg * Math.PI) / 180
+}
+
+function routingBaseUrl() {
+  return (process.env.ROUTING_BASE_URL || 'https://router.project-osrm.org').replace(/\/+$/, '')
+}
+
+function routeKey(input: { fromLat: number; fromLng: number; toLat: number; toLng: number }) {
+  return `${input.fromLat},${input.fromLng}->${input.toLat},${input.toLng}`
+}
+
+/** Shared OSRM fetch limiter so concurrent route requests are bounded. */
+export function fetchOsrm(url: string, timeoutMs: number): Promise<Response> {
+  return osrmLimiter(() =>
+    fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { Accept: 'application/json' },
+    }),
+  )
+}
+
+export function __resetDistanceCachesForTests() {
+  routeCache.clear()
+  inFlightRoutes.clear()
 }
 
 export function haversineDistanceKm(input: {
@@ -50,38 +89,45 @@ export async function getDeliveryDistanceKm(input: {
     return 0.1
   }
 
-  const baseUrl = (process.env.ROUTING_BASE_URL || 'https://router.project-osrm.org')
-    .replace(/\/+$/, '')
+  const key = routeKey(input)
+  const cached = routeCache.get(key)
+  if (cached !== undefined) return cached
 
-  const url =
-    `${baseUrl}/route/v1/driving/` +
-    `${input.fromLng},${input.fromLat};${input.toLng},${input.toLat}` +
-    '?overview=false'
+  return inFlightRoutes.run(key, async () => {
+    // Another request may have populated the cache before this task started.
+    const cachedAfterQueue = routeCache.get(key)
+    if (cachedAfterQueue !== undefined) return cachedAfterQueue
 
-  try {
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(5000),
-      headers: { Accept: 'application/json' },
-    })
+    const url =
+      `${routingBaseUrl()}/route/v1/driving/` +
+      `${input.fromLng},${input.fromLat};${input.toLng},${input.toLat}` +
+      '?overview=false'
 
-    if (!response.ok) {
-      throw new Error(`Routing service returned HTTP ${response.status}`)
+    try {
+      const response = await fetchOsrm(url, ROUTING_TIMEOUT_MS)
+
+      if (!response.ok) {
+        throw new Error(`Routing service returned HTTP ${response.status}`)
+      }
+
+      const result = (await response.json()) as {
+        code?: string
+        routes?: Array<{ distance?: number }>
+      }
+
+      const meters = result.routes?.[0]?.distance
+
+      if (result.code !== 'Ok' || !Number.isFinite(meters) || (meters ?? 0) <= 0) {
+        throw new Error('No road route was returned')
+      }
+
+      const distanceKm = Math.max(0.1, Math.round((meters! / 1000) * 100) / 100)
+      routeCache.set(key, distanceKm)
+      return distanceKm
+    } catch {
+      // Fallback to road-adjusted Haversine distance if external routing is unavailable or timed out.
+      // Do not cache fallback estimates so a later request can use OSRM again.
+      return haversineDistanceKm(input)
     }
-
-    const result = (await response.json()) as {
-      code?: string
-      routes?: Array<{ distance?: number }>
-    }
-
-    const meters = result.routes?.[0]?.distance
-
-    if (result.code !== 'Ok' || !Number.isFinite(meters) || (meters ?? 0) <= 0) {
-      throw new Error('No road route was returned')
-    }
-
-    return Math.max(0.1, Math.round((meters! / 1000) * 100) / 100)
-  } catch {
-    // Fallback to road-adjusted Haversine distance if external routing is unavailable or timed out.
-    return haversineDistanceKm(input)
-  }
+  })
 }

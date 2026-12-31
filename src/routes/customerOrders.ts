@@ -13,6 +13,7 @@ import {
   resolveCheckoutCoords,
 } from '../services/deliveryAddress.js'
 import { validateAddressTextVsGps } from '../services/deliveryAddressConsistency.js'
+import { checkoutRiderContact } from '../domain/checkoutPolicy.js'
 import { codPayload } from '../services/cod.js'
 import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from '../services/currency.js'
@@ -302,8 +303,7 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
         recipientName: order.recipientName,
         recipientPhone: order.recipientPhone,
         addressLine: order.addressLine,
-        riderName: null,
-        riderPhone: null,
+        ...checkoutRiderContact(order),
       })),
     })
   } catch (error) {

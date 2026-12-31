@@ -25,6 +25,11 @@ import { financialCheckoutBlocker, promoDiscountFitsMerchandise } from './loyalt
 import { activeLoyaltyAllowsPromotionStacking } from './loyaltyPolicy.js'
 import { allocateOrderDiscount } from './orderRefundAccounting.js'
 import {
+  assertCheckoutReplayOwner,
+  assertPaymentAmountMatches,
+  isUniqueConstraintViolation,
+} from '../domain/checkoutPolicy.js'
+import {
   validateAddressTextVsGps,
   validateStoreMetroMatchesDeliveryPin,
 } from './deliveryAddressConsistency.js'
@@ -1215,30 +1220,35 @@ export async function placeMultiStoreCheckout(input: {
   prescriptionNumber?: string
   confirmSplit?: boolean
 }) {
-  const existing = await prisma.checkoutGroup.findUnique({
-    where: { idempotencyKey: input.idempotencyKey },
-    include: {
-      orders: {
-        include: {
-          items: true,
-          charges: true,
-          store: true,
-          rider: true,
-          paymentTransaction: true,
+  const replayExisting = async () => {
+    const existing = await prisma.checkoutGroup.findUnique({
+      where: { idempotencyKey: input.idempotencyKey },
+      include: {
+        orders: {
+          include: {
+            items: true,
+            charges: true,
+            store: true,
+            rider: true,
+            paymentTransaction: true,
+          },
         },
+        paymentTransaction: true,
       },
-      paymentTransaction: true,
-    },
-  })
-  if (existing) {
+    })
+    if (!existing) return null
+    assertCheckoutReplayOwner(existing, input.customerId)
     return {
       checkoutGroupId: existing.id,
       orders: existing.orders,
       combinedTotal: existing.orders.reduce((sum, order) => sum + money(order.total), 0),
-      reused: true,
+      reused: true as const,
       paymentTransaction: existing.paymentTransaction,
     }
   }
+
+  const initialReplay = await replayExisting()
+  if (initialReplay) return initialReplay
 
   const addressId =
     input.deliveryType === 'pickup'
@@ -1279,15 +1289,26 @@ export async function placeMultiStoreCheckout(input: {
   let paymentLabel = input.paymentLabel
   let paymentStatus: 'paid' | 'unpaid' = isCod ? 'unpaid' : input.paymentStatus === 'unpaid' ? 'unpaid' : 'paid'
   let paymentTransactionId: string | undefined
+  let claimedPaymentAmount: number | undefined
 
   if (input.paymentTransactionId) {
-    const claimed = await claimPaymentForCheckout({
-      customerId: input.customerId,
-      paymentTransactionId: input.paymentTransactionId,
-      expectedAmount: plan.combinedTotal,
-      paymentLabel: input.paymentLabel,
-    })
+    let claimed
+    try {
+      claimed = await claimPaymentForCheckout({
+        customerId: input.customerId,
+        paymentTransactionId: input.paymentTransactionId,
+        expectedAmount: plan.combinedTotal,
+        paymentLabel: input.paymentLabel,
+      })
+    } catch (error) {
+      // A parallel retry with the same idempotency key may have committed the
+      // checkout and consumed the payment first; replay that group.
+      const replay = await replayExisting()
+      if (replay) return replay
+      throw error
+    }
     paymentTransactionId = claimed.txn.id
+    claimedPaymentAmount = money(claimed.txn.amount)
     paymentLabel = claimed.paymentLabel
     paymentStatus = 'paid'
   }
@@ -1349,6 +1370,11 @@ export async function placeMultiStoreCheckout(input: {
         }, { tx, afterCommit, assignedRider }))
       }
       if (paymentTransactionId) {
+        if (claimedPaymentAmount != null) {
+          const actualCombinedTotal =
+            Math.round(orders.reduce((sum, order) => sum + money(order.total), 0) * 100) / 100
+          assertPaymentAmountMatches(claimedPaymentAmount, actualCombinedTotal)
+        }
         await tx.paymentTransaction.update({
           where: { id: paymentTransactionId }, data: { orderNumber: orders[0]?.number ?? '' },
         })
@@ -1357,6 +1383,12 @@ export async function placeMultiStoreCheckout(input: {
     }, { maxWait: 10000, timeout: 60000 })
   } catch (error) {
     if (paymentTransactionId) await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+    if (isUniqueConstraintViolation(error)) {
+      // Concurrent duplicate checkouts collide on CheckoutGroup.idempotencyKey;
+      // return the winner's committed group instead of failing the retry.
+      const replay = await replayExisting()
+      if (replay) return replay
+    }
     throw error
   }
 

@@ -4,6 +4,11 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { getActiveCurrencyConfig } from './currency.js'
 import { money } from './money.js'
+import {
+  assertPaymentAmountMatches,
+  assertPaymentSimulationReplayAllowed,
+  isUniqueConstraintViolation,
+} from '../domain/checkoutPolicy.js'
 
 export type CardMethod = 'debit_card' | 'credit_card'
 
@@ -164,6 +169,37 @@ export function listPublishedTestCards() {
   }
 }
 
+const paymentTxnInclude = {
+  customer: { select: { id: true, name: true, email: true } },
+  orders: { include: { store: { select: { name: true } } } },
+  checkoutGroup: { select: { id: true } },
+} satisfies Prisma.PaymentTransactionInclude
+
+type PaymentTxnWithRelations = Prisma.PaymentTransactionGetPayload<{
+  include: typeof paymentTxnInclude
+}>
+
+function findPaymentByIdempotencyKey(idempotencyKey: string) {
+  return prisma.paymentTransaction.findUnique({
+    where: { idempotencyKey },
+    include: paymentTxnInclude,
+  })
+}
+
+function assertSimulationReplayAllowed(
+  existing: PaymentTxnWithRelations,
+  request: { customerId: string; amount: number; method: CardMethod },
+) {
+  assertPaymentSimulationReplayAllowed(
+    {
+      customerId: existing.customerId,
+      amount: money(existing.amount),
+      method: existing.method,
+    },
+    request,
+  )
+}
+
 export async function simulateCardPayment(input: {
   customerId: string
   amount: number
@@ -180,15 +216,14 @@ export async function simulateCardPayment(input: {
     throw new HttpError(400, 'Payment amount must be greater than zero')
   }
 
-  const existing = await prisma.paymentTransaction.findUnique({
-    where: { idempotencyKey: input.idempotencyKey },
-    include: {
-      customer: { select: { id: true, name: true, email: true } },
-      orders: { include: { store: { select: { name: true } } } },
-      checkoutGroup: { select: { id: true } },
-    },
-  })
+  const existing = await findPaymentByIdempotencyKey(input.idempotencyKey)
   if (existing) {
+    // A key issued to another customer must never replay its transaction.
+    assertSimulationReplayAllowed(existing, {
+      customerId: input.customerId,
+      amount,
+      method: input.method,
+    })
     return { ...mapTxn(existing), reused: true as const }
   }
 
@@ -229,28 +264,38 @@ export async function simulateCardPayment(input: {
   const currency = input.currency?.trim() || active?.code || 'PKR'
 
   const succeeded = scenario.outcome === 'succeeded'
-  const created = await prisma.paymentTransaction.create({
-    data: {
-      transactionId: newTransactionId(),
+  let created: PaymentTxnWithRelations
+  try {
+    created = await prisma.paymentTransaction.create({
+      data: {
+        transactionId: newTransactionId(),
+        customerId: input.customerId,
+        amount,
+        currency,
+        method: input.method,
+        status: succeeded ? 'succeeded' : 'failed',
+        cardLast4: pan.slice(-4),
+        cardBrand: scenario.brand || brand,
+        cardholderName: name,
+        failureCode: succeeded ? '' : scenario.failureCode || 'payment_failed',
+        failureMessage: succeeded ? '' : scenario.failureMessage || 'Payment failed',
+        idempotencyKey: input.idempotencyKey,
+        paidAt: succeeded ? new Date() : null,
+      },
+      include: paymentTxnInclude,
+    })
+  } catch (error) {
+    if (!isUniqueConstraintViolation(error)) throw error
+    // A parallel retry with the same key may have created the transaction first.
+    const concurrent = await findPaymentByIdempotencyKey(input.idempotencyKey)
+    if (!concurrent) throw error
+    assertSimulationReplayAllowed(concurrent, {
       customerId: input.customerId,
       amount,
-      currency,
       method: input.method,
-      status: succeeded ? 'succeeded' : 'failed',
-      cardLast4: pan.slice(-4),
-      cardBrand: scenario.brand || brand,
-      cardholderName: name,
-      failureCode: succeeded ? '' : scenario.failureCode || 'payment_failed',
-      failureMessage: succeeded ? '' : scenario.failureMessage || 'Payment failed',
-      idempotencyKey: input.idempotencyKey,
-      paidAt: succeeded ? new Date() : null,
-    },
-    include: {
-      customer: { select: { id: true, name: true, email: true } },
-      orders: { include: { store: { select: { name: true } } } },
-      checkoutGroup: { select: { id: true } },
-    },
-  })
+    })
+    return { ...mapTxn(concurrent), reused: true as const }
+  }
 
   return { ...mapTxn(created), reused: false as const }
 }
@@ -283,13 +328,7 @@ export async function claimPaymentForCheckout(input: {
     ) {
       throw new HttpError(409, 'This payment was already used for an order', 'PAYMENT_ALREADY_USED')
     }
-    if (Math.abs(money(existing.amount) - input.expectedAmount) > 0.01) {
-      throw new HttpError(
-        409,
-        `Payment amount ${money(existing.amount).toFixed(2)} does not match order total ${input.expectedAmount.toFixed(2)}`,
-        'PAYMENT_AMOUNT_MISMATCH',
-      )
-    }
+    assertPaymentAmountMatches(money(existing.amount), input.expectedAmount)
 
     const reserved = await tx.paymentTransaction.updateMany({
       where: {
@@ -421,3 +460,4 @@ export async function listPaymentTransactions(input: {
     transactions: mapped,
   }
 }
+

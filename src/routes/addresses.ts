@@ -6,11 +6,32 @@ import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import {
   formatAddressLine as formatStructuredLine,
+  GeocoderUnavailableError,
   geocodeStructuredAddress,
   reverseGeocode,
   searchPlaces,
 } from '../services/geocode.js'
 import { formatAddressLine as formatCustomerLine } from '../services/deliveryAddress.js'
+
+export type GeocoderAction = 'search' | 'reverse' | 'save'
+
+/** Convert a geocoder outage into a retryable HTTP error without leaking internals. */
+export function geocoderHttpError(error: unknown, action: GeocoderAction): unknown {
+  if (!(error instanceof GeocoderUnavailableError)) return error
+  const timedOut = error.reason === 'timeout'
+  const message = timedOut
+    ? action === 'search'
+      ? 'Address search timed out. Check your connection and try again.'
+      : action === 'reverse'
+        ? 'Address lookup timed out. Check your connection and try again.'
+        : 'Address verification timed out. Check your connection and try again.'
+    : action === 'search'
+      ? 'Address search is temporarily unavailable. Please try again.'
+      : action === 'reverse'
+        ? 'Address lookup is temporarily unavailable. Please try again.'
+        : 'Address verification is temporarily unavailable. Please try again.'
+  return new HttpError(503, message, timedOut ? 'GEOCODER_TIMEOUT' : 'GEOCODER_UNAVAILABLE')
+}
 
 const addressInput = z.object({
   label: z.string().trim().min(1).max(40),
@@ -146,7 +167,7 @@ addressRouter.get('/search', async (req, res, next) => {
     const places = results.filter((place) => isPakistanPlace(place))
     res.json({ places: places.slice(0, 6) })
   } catch (error) {
-    next(error)
+    next(geocoderHttpError(error, 'search'))
   }
 })
 
@@ -164,7 +185,7 @@ addressRouter.get('/reverse', async (req, res, next) => {
     const place = result && isPakistanPlace(result) ? result : null
     res.json({ place })
   } catch (error) {
-    next(error)
+    next(geocoderHttpError(error, 'reverse'))
   }
 })
 
@@ -328,7 +349,11 @@ addressRouter.post('/', async (req, res, next) => {
 
     res.status(201).json(mapAddress(created))
   } catch (error) {
-    next(error instanceof z.ZodError ? new HttpError(400, 'Check the address') : error)
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, 'Check the address')
+        : geocoderHttpError(error, 'save'),
+    )
   }
 })
 
@@ -469,7 +494,11 @@ addressRouter.patch('/:id', async (req, res, next) => {
 
     res.json(mapAddress(updated))
   } catch (error) {
-    next(error instanceof z.ZodError ? new HttpError(400, 'Check the address') : error)
+    next(
+      error instanceof z.ZodError
+        ? new HttpError(400, 'Check the address')
+        : geocoderHttpError(error, 'save'),
+    )
   }
 })
 
