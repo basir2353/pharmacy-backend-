@@ -2,14 +2,15 @@ import type { ChargeRule, Prisma } from '@prisma/client'
 import { calculateCharges, DeliveryRuleConfigurationError, type ChargeRuleInput } from '../domain/charges.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { validateDeliveryCity } from '../domain/deliveryArea.js'
+import { isPakistanCoordinate } from '../domain/pakistanLocation.js'
 import { isExpired } from '../lib/expiry.js'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { notifyCustomer, notifyRiderInbox } from './notifications.js'
+import { mapWithConcurrency } from './asyncUtils.js'
 import { getDeliveryDistanceKm } from './distance.js'
 import { resolveDeliveryDistanceKmForDisplay } from './deliveryDistanceDisplay.js'
 import { formatAddressLine as formatCustomerLine } from './deliveryAddress.js'
-import { geocodeStructuredAddress } from './geocode.js'
 import { codPayload, isCodPaymentLabel } from './cod.js'
 import { dec, money } from './money.js'
 import {
@@ -21,10 +22,19 @@ import { listAvailableNetworkRiders, lockAvailableRider, riderOrderCapacity } fr
 import { getDeliveryOtpPublicStatus } from './deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from './currency.js'
 import { destinationCoordsFromAddressJson } from './pickupVerify.js'
+import { getDeliveryRadiusKm } from './mobileConfig.js'
+import { assertPromoUsable } from './promos.js'
 import {
-  validateAddressTextVsGps,
-  validateStoreMetroMatchesDeliveryPin,
-} from './deliveryAddressConsistency.js'
+  allocateFixedPromoDiscount,
+  applyFixedDiscount,
+  planPromoRedemption,
+  promoGroupRedemptionBlocked,
+} from '../domain/promoPolicy.js'
+import {
+  assertCheckoutReplayOwner,
+  assertPaymentAmountMatches,
+  isUniqueConstraintViolation,
+} from '../domain/checkoutPolicy.js'
 
 export type DeliveryType = 'standard' | 'express' | 'pickup'
 
@@ -61,6 +71,21 @@ export function toRule(rule: ChargeRule): ChargeRuleInput {
   }
 }
 
+type DbClient = Prisma.TransactionClient | typeof prisma
+
+export type PromoOverride = {
+  promoId: string
+  code: string
+  discount: number
+  /** False when a split-cart group discount cannot be persisted as one redemption. */
+  recordRedemption?: boolean
+}
+
+/** Serialize promo usage checks for transactions that can record a redemption. */
+async function lockPromoUsage(tx: Prisma.TransactionClient, promoId: string) {
+  await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${promoId})::bigint)::text AS locked`
+}
+
 type VerifiedItem = { name?: string; strength?: string; quantity?: string; sku?: string }
 
 function matchesVerified(productName: string, sku: string, items: VerifiedItem[]) {
@@ -81,9 +106,14 @@ export async function quoteOrder(input: {
   prescriptionNumber?: string
   customerId?: string
   enforceRx?: boolean
+  /** Internal: group checkout already validated the promo and allocated this store's share. */
+  promoOverride?: PromoOverride
+  /** Optional transaction client so checkout re-quotes see their own writes. */
+  db?: Prisma.TransactionClient
 }) {
+  const db = input.db ?? prisma
   if (!input.items?.length) throw new HttpError(400, 'Cart is empty', 'EMPTY_CART')
-  const store = await prisma.store.findUnique({ where: { id: input.storeId } })
+  const store = await db.store.findUnique({ where: { id: input.storeId } })
   if (!store) throw new HttpError(404, 'Store not found')
   const storeEligibility = getStoreOrderEligibility(store)
   if (!storeEligibility.eligible) {
@@ -94,7 +124,7 @@ export async function quoteOrder(input: {
     )
   }
 
-
+  const deliveryRadiusKm = await getDeliveryRadiusKm(db)
   let deliveryDistanceKm: number | null = null
   let resolvedAddressLine = ''
 
@@ -103,7 +133,7 @@ export async function quoteOrder(input: {
       throw new HttpError(400, 'Select a saved delivery address')
     }
 
-    const address = await prisma.customerAddress.findFirst({
+    const address = await db.customerAddress.findFirst({
       where: { id: input.addressId, customerId: input.customerId },
     })
 
@@ -123,60 +153,35 @@ export async function quoteOrder(input: {
         line: address.line,
       }) || address.line
 
-    let toLat = address.latitude
-    let toLng = address.longitude
-
-    if (toLat == null || toLng == null) {
-      const geocoded = await geocodeStructuredAddress({
-        street: address.street,
-        subCity: address.subCity,
-        city: address.city,
-        state: address.state,
-        postalCode: address.postalCode,
-        country: address.country,
-        line: address.line,
-      })
-      if (geocoded) {
-        toLat = geocoded.latitude
-        toLng = geocoded.longitude
-        await prisma.customerAddress.update({
-          where: { id: address.id },
-          data: { latitude: toLat, longitude: toLng },
-        })
-      }
-    }
+    const toLat = address.latitude
+    const toLng = address.longitude
 
     if (
       toLat == null ||
       toLng == null ||
-      store.mapLat == null ||
-      store.mapLng == null
+      !Number.isFinite(toLat) ||
+      !Number.isFinite(toLng) ||
+      !isPakistanCoordinate(toLat, toLng)
     ) {
       throw new HttpError(
         400,
-        'GPS coordinates are missing. Update your delivery place using Search or Current Location.'
+        'GPS coordinates are missing or invalid. Update your delivery place using Search or Current Location.',
+        'ADDRESS_GPS_REQUIRED',
       )
     }
 
-    const textGps = validateAddressTextVsGps({
-      city: address.city,
-      area: address.subCity,
-      line: address.line,
-      lat: toLat,
-      lng: toLng,
-    })
-    if (!textGps.ok) {
-      throw new HttpError(400, textGps.reason, textGps.code)
-    }
-    const storePin = validateStoreMetroMatchesDeliveryPin({
-      storeLat: store.mapLat,
-      storeLng: store.mapLng,
-      destLat: toLat,
-      destLng: toLng,
-      storeName: store.name,
-    })
-    if (!storePin.ok) {
-      throw new HttpError(400, storePin.reason, storePin.code)
+    if (
+      store.mapLat == null ||
+      store.mapLng == null ||
+      !Number.isFinite(store.mapLat) ||
+      !Number.isFinite(store.mapLng) ||
+      !isPakistanCoordinate(store.mapLat, store.mapLng)
+    ) {
+      throw new HttpError(
+        400,
+        'This pharmacy does not have a verified map location yet. Choose another pharmacy.',
+        'STORE_COORDINATES_MISSING',
+      )
     }
 
     deliveryDistanceKm = await getDeliveryDistanceKm({
@@ -185,21 +190,26 @@ export async function quoteOrder(input: {
       toLat,
       toLng,
     })
+    if (!Number.isFinite(deliveryDistanceKm) || deliveryDistanceKm < 0) {
+      throw new HttpError(
+        400,
+        'Outside delivery area: delivery distance could not be verified.',
+        'OUT_OF_CITY',
+      )
+    }
 
     const areaCheck = validateDeliveryCity({
       storeName: store.name,
       storeCity: store.city,
       storeAddress: store.address,
       storeCountry: store.country,
-      deliveryCities: store.deliveryCities,
-      maxDeliveryDistanceKm: store.maxDeliveryDistanceKm,
-      customerCity: address.city,
+      deliveryRadiusKm,
       customerCountry: address.country,
-      customerLine: address.line,
       distanceKm: deliveryDistanceKm,
     })
 
-    // Always honor Admin deliveryCities / radius for customer checkout.
+    // Eligibility is GPS distance within the platform-wide Admin radius;
+    // city text and legacy per-store radius/city lists never gate checkout.
     if (!areaCheck.allowed) {
       throw new HttpError(
         400,
@@ -208,7 +218,7 @@ export async function quoteOrder(input: {
       )
     }
   }
-  const products = await prisma.product.findMany({
+  const products = await db.product.findMany({
     where: { id: { in: input.items.map((item) => item.productId) } },
   })
   const byId = new Map(products.map((product) => [product.id, product]))
@@ -238,7 +248,7 @@ export async function quoteOrder(input: {
   if (input.enforceRx && rxLines.length) {
     if (!input.customerId) throw new HttpError(401, 'Sign in to order prescription medicines')
     const prescription = input.prescriptionNumber
-      ? await prisma.prescription.findFirst({
+      ? await db.prescription.findFirst({
           where: {
             number: input.prescriptionNumber,
             customerId: input.customerId,
@@ -246,7 +256,7 @@ export async function quoteOrder(input: {
             status: 'approved',
           },
         })
-      : await prisma.prescription.findFirst({
+      : await db.prescription.findFirst({
           where: {
             customerId: input.customerId,
             storeId: input.storeId,
@@ -271,7 +281,7 @@ export async function quoteOrder(input: {
     }
   }
 
-  const rules = await prisma.chargeRule.findMany({ where: { storeId: input.storeId, active: true } })
+  const rules = await db.chargeRule.findMany({ where: { storeId: input.storeId, active: true } })
   let charges: ReturnType<typeof calculateCharges>
   try {
     charges = calculateCharges(
@@ -279,6 +289,7 @@ export async function quoteOrder(input: {
       input.deliveryType,
       rules.map(toRule),
       deliveryDistanceKm,
+      deliveryRadiusKm,
     )
   } catch (error) {
     if (error instanceof DeliveryRuleConfigurationError) {
@@ -288,20 +299,46 @@ export async function quoteOrder(input: {
   }
   let discount = 0
   let promoLabel = ''
-  if (input.promoCode?.trim()) {
-    const promo = await prisma.promoCode.findFirst({
-      where: { code: input.promoCode.trim().toUpperCase(), active: true },
-    })
+  let appliedPromo: { id: string; code: string; discount: number } | null = null
+  if (input.promoOverride) {
+    // Group checkout validates and allocates once at group level; guard the
+    // store-level discount against its own product subtotal.
+    discount = allocateFixedPromoDiscount({
+      discount: input.promoOverride.discount,
+      stores: [{ storeId: input.storeId, subtotal: productSubtotal }],
+    }).appliedDiscount
+    promoLabel = input.promoOverride.code
+    appliedPromo = {
+      id: input.promoOverride.promoId,
+      code: input.promoOverride.code,
+      discount,
+    }
+  } else if (input.promoCode?.trim()) {
+    const code = input.promoCode.trim().toUpperCase()
+    const promo = await db.promoCode.findUnique({ where: { code } })
     if (!promo) throw new HttpError(400, 'Promo code is not valid')
-    discount = money(promo.discount)
+    if (input.db) await lockPromoUsage(input.db, promo.id)
+    // Enforce schedule, store targeting, total usage and per-customer limits.
+    await assertPromoUsable(promo, {
+      storeId: input.storeId,
+      customerId: input.customerId,
+      db,
+    })
+    discount = allocateFixedPromoDiscount({
+      discount: money(promo.discount),
+      storeIds: promo.storeIds,
+      stores: [{ storeId: input.storeId, subtotal: productSubtotal }],
+    }).appliedDiscount
     promoLabel = promo.code
+    appliedPromo = { id: promo.id, code: promo.code, discount }
   }
-  const total = Math.max(0, Math.round((charges.total - discount) * 100) / 100)
+  const total = applyFixedDiscount(charges.total, discount)
   return {
     lines,
     store,
     deliveryDistanceKm,
     resolvedAddressLine,
+    promo: appliedPromo,
     charges: { ...charges, discount, total, promoCode: promoLabel || null },
   }
 }
@@ -322,6 +359,8 @@ export async function placeOrder(input: {
   checkoutGroupId?: string
   items: { productId: string; quantity: number }[]
   promoCode?: string
+  /** Internal: pre-validated per-store allocation from the group checkout. */
+  promoOverride?: PromoOverride
   prescriptionNumber?: string
   channel?: string
 }, options?: { tx: Prisma.TransactionClient; afterCommit: Array<() => Promise<void>>; assignedRider?: Awaited<ReturnType<typeof findAssignedRiderForStore>> }) {
@@ -338,7 +377,9 @@ export async function placeOrder(input: {
     throw new HttpError(401, 'Sign in again to place this order')
   }
   input.customerId = customer.id
-  const quoted = await quoteOrder({ ...input, enforceRx: true })
+  // Inside a checkout transaction, re-quote through that client so promo usage
+  // written by earlier sub-orders is visible to usage-limit checks.
+  const quoted = await quoteOrder({ ...input, enforceRx: true, db: options?.tx })
   const isCardLabel = /debit card|credit card/i.test(input.paymentLabel)
   if (isCardLabel && !input.paymentTransactionId) {
     throw new HttpError(
@@ -358,6 +399,26 @@ export async function placeOrder(input: {
   }
 
   const createOrder = async (tx: Prisma.TransactionClient) => {
+    // Single-order checkout: the captured payment must still equal the freshly
+    // quoted total when the order is committed. Multi-store checkout performs
+    // the equivalent check against the combined group total.
+    if (input.paymentTransactionId && !input.checkoutGroupId) {
+      const paidTxn = await tx.paymentTransaction.findUnique({
+        where: { id: input.paymentTransactionId },
+        select: { customerId: true, amount: true, status: true },
+      })
+      if (!paidTxn || paidTxn.customerId !== input.customerId) {
+        throw new HttpError(404, 'Payment not found', 'PAYMENT_NOT_FOUND')
+      }
+      if (paidTxn.status !== 'succeeded') {
+        throw new HttpError(
+          409,
+          'Payment was not successful. Retry with another card.',
+          'PAYMENT_NOT_SUCCESS',
+        )
+      }
+      assertPaymentAmountMatches(money(paidTxn.amount), quoted.charges.total)
+    }
     if (assignedRider) assignedRider = await lockAvailableRider(tx, assignedRider.id)
     const number = await allocateNextOrderNumber(tx)
     for (const line of quoted.lines) {
@@ -485,6 +546,21 @@ export async function placeOrder(input: {
       },
       include: { items: true, charges: true, store: true, rider: true, activities: true, customer: true },
     })
+
+    if (
+      quoted.promo &&
+      Math.round(quoted.charges.discount * 100) > 0 &&
+      input.promoOverride?.recordRedemption !== false
+    ) {
+      await tx.promoRedemption.create({
+        data: {
+          promoId: quoted.promo.id,
+          orderId: created.id,
+          customerId: input.customerId,
+          discount: dec(quoted.charges.discount),
+        },
+      })
+    }
 
     const itemSummary = created.items.map((item) => `${item.name}×${item.quantity}`).join(', ')
     const customerLabel = created.customer?.name || 'Customer'
@@ -1068,15 +1144,19 @@ export async function receiptHtml(
   </div></body></html>`
 }
 
-async function resolveCustomerAddressId(customerId: string, addressId?: string) {
+async function resolveCustomerAddressId(
+  customerId: string,
+  addressId?: string,
+  db: DbClient = prisma,
+) {
   if (addressId) {
-    const match = await prisma.customerAddress.findFirst({
+    const match = await db.customerAddress.findFirst({
       where: { id: addressId, customerId },
       select: { id: true },
     })
     if (match) return match.id
   }
-  const fallback = await prisma.customerAddress.findFirst({
+  const fallback = await db.customerAddress.findFirst({
     where: { customerId },
     orderBy: [{ isDefault: 'desc' }, { label: 'asc' }],
     select: { id: true },
@@ -1084,21 +1164,36 @@ async function resolveCustomerAddressId(customerId: string, addressId?: string) 
   return fallback?.id
 }
 
-export async function planCheckoutSplit(input: {
+type CheckoutPlanPromo = {
+  promoId: string
+  code: string
+  discountByStore: Map<string, number>
+  /** True only when the whole group discount maps to one real order redemption. */
+  recordRedemption: boolean
+}
+
+type CheckoutPlanInput = {
   customerId: string
   deliveryType: DeliveryType
   items: { productId: string; quantity: number }[]
   promoCode?: string
   prescriptionNumber?: string
   addressId?: string
-}) {
+  /** Internal: run plan/can-create queries inside the checkout transaction. */
+  db?: Prisma.TransactionClient
+}
+
+async function buildCheckoutPlan(input: CheckoutPlanInput) {
+  const db: DbClient = input.db ?? prisma
   if (!input.items.length) throw new HttpError(400, 'Cart is empty', 'EMPTY_CART')
   const addressId =
-    input.deliveryType === 'pickup' ? undefined : await resolveCustomerAddressId(input.customerId, input.addressId)
+    input.deliveryType === 'pickup'
+      ? undefined
+      : await resolveCustomerAddressId(input.customerId, input.addressId, db)
   if (input.deliveryType !== 'pickup' && !addressId) {
     throw new HttpError(400, 'Select a saved delivery address')
   }
-  const products = await prisma.product.findMany({
+  const products = await db.product.findMany({
     where: { id: { in: input.items.map((item) => item.productId) } },
     include: { store: true },
   })
@@ -1112,20 +1207,93 @@ export async function planCheckoutSplit(input: {
     groups.set(product.storeId, list)
   }
 
-  const storePlans = []
-  for (const [storeId, items] of groups) {
-    const quoted = await quoteOrder({
-      storeId,
-      addressId,
-      deliveryType: input.deliveryType,
-      items,
-      promoCode: input.promoCode,
-      prescriptionNumber: input.prescriptionNumber,
-      customerId: input.customerId,
-      enforceRx: false,
+  const storeQuotes = await mapWithConcurrency(
+    [...groups.entries()],
+    3,
+    async ([storeId, items]) => {
+      try {
+        // Promo validation/allocation happens once for the group below.
+        const quoted = await quoteOrder({
+          storeId,
+          addressId,
+          deliveryType: input.deliveryType,
+          items,
+          prescriptionNumber: input.prescriptionNumber,
+          customerId: input.customerId,
+          enforceRx: false,
+          db: input.db,
+        })
+        return { ok: true as const, quoted }
+      } catch (error) {
+        return { ok: false as const, error }
+      }
+    },
+  )
+  const quotedStores = []
+  for (const outcome of storeQuotes) {
+    if (!outcome.ok) throw outcome.error
+    quotedStores.push(outcome.quoted)
+  }
+
+  let planPromo: CheckoutPlanPromo | null = null
+  if (input.promoCode?.trim()) {
+    const code = input.promoCode.trim().toUpperCase()
+    const promoCode = await db.promoCode.findUnique({ where: { code } })
+    if (!promoCode) throw new HttpError(400, 'Promo code is not valid')
+    if (input.db) await lockPromoUsage(input.db, promoCode.id)
+    const allocation = allocateFixedPromoDiscount({
+      discount: money(promoCode.discount),
+      storeIds: promoCode.storeIds,
+      stores: quotedStores.map((quoted) => ({
+        storeId: quoted.store.id,
+        subtotal: quoted.charges.productSubtotal,
+      })),
     })
-    storePlans.push({
-      storeId,
+    if (allocation.eligibleStoreIds.length === 0) {
+      // Preserve quoteOrder's restriction ordering (active/schedule before store).
+      await assertPromoUsable(promoCode, {
+        storeId: quotedStores[0]!.store.id,
+        customerId: input.customerId,
+        db,
+      })
+      throw new HttpError(400, 'This promo is not available at this store', 'PROMO_STORE')
+    }
+    // Schedule and usage limits are enforced once for the whole group.
+    await assertPromoUsable(promoCode, {
+      customerId: input.customerId,
+      db,
+    })
+    if (promoGroupRedemptionBlocked(promoCode, allocation)) {
+      // A usage-limited promo cannot be safely discounted across several
+      // orders because one group use cannot be recorded in PromoRedemption
+      // (required orderId FK, no checkoutGroupId). Fail closed rather than
+      // double-counting per sub-order or silently bypassing the limit.
+      throw new HttpError(
+        409,
+        'This promo cannot be applied to a cart split across multiple pharmacies because its usage limit cannot be recorded. Remove the promo or order from a single pharmacy.',
+        'PROMO_SPLIT_REDEMPTION_UNSUPPORTED',
+      )
+    }
+    // For an unlimited promo whose discount spans several orders, apply the
+    // allocation but do not fake/duplicate PromoRedemptions; group-level
+    // redemption persistence remains blocked on the schema constraint.
+    planPromo = {
+      promoId: promoCode.id,
+      code: promoCode.code,
+      discountByStore: new Map(
+        allocation.allocations.map((row) => [row.storeId, row.discount]),
+      ),
+      recordRedemption: planPromoRedemption(allocation).kind === 'order',
+    }
+  }
+
+  const storePlans = quotedStores.map((quoted) => {
+    const discount = planPromo
+      ? (planPromo.discountByStore.get(quoted.store.id) ?? 0)
+      : 0
+    const total = applyFixedDiscount(quoted.charges.total, discount)
+    return {
+      storeId: quoted.store.id,
       storeName: quoted.store.name,
       storeAddress: quoted.store.address,
       items: quoted.lines.map((line) => ({
@@ -1137,11 +1305,18 @@ export async function planCheckoutSplit(input: {
         lineTotal: line.lineTotal,
       })),
       ...quoted.charges,
+      discount,
+      total,
+      promoCode: discount > 0 && planPromo ? planPromo.code : null,
       etaMinutes: input.deliveryType === 'express' ? 30 : input.deliveryType === 'pickup' ? 20 : 60,
-    })
-  }
+    }
+  })
 
-  const combinedTotal = Math.round(storePlans.reduce((sum, plan) => sum + plan.total, 0) * 100) / 100
+  const combinedTotalMini = storePlans.reduce(
+    (sum, plan) => sum + Math.round(plan.total * 100),
+    0,
+  )
+  const combinedTotal = combinedTotalMini / 100
   return {
     split: storePlans.length > 1,
     stores: storePlans,
@@ -1150,6 +1325,47 @@ export async function planCheckoutSplit(input: {
       storePlans.length > 1
         ? 'Your cart ships from more than one pharmacy. Confirm the split to place both orders together.'
         : null,
+    promo: planPromo,
+  }
+}
+
+export async function planCheckoutSplit(input: CheckoutPlanInput) {
+  const { split, stores, combinedTotal, message } = await buildCheckoutPlan(input)
+  return { split, stores, combinedTotal, message }
+}
+
+const checkoutReplayInclude = {
+  orders: {
+    include: {
+      items: true,
+      charges: true,
+      store: true,
+      rider: true,
+      paymentTransaction: true,
+    },
+  },
+  paymentTransaction: true,
+} satisfies Prisma.CheckoutGroupInclude
+
+type CheckoutReplayGroup = Prisma.CheckoutGroupGetPayload<{
+  include: typeof checkoutReplayInclude
+}>
+
+function findCheckoutGroupByKey(idempotencyKey: string) {
+  return prisma.checkoutGroup.findUnique({
+    where: { idempotencyKey },
+    include: checkoutReplayInclude,
+  })
+}
+
+function mapReusedCheckout(group: CheckoutReplayGroup) {
+  return {
+    checkoutGroupId: group.id,
+    orders: group.orders,
+    combinedTotal:
+      Math.round(group.orders.reduce((sum, order) => sum + money(order.total), 0) * 100) / 100,
+    reused: true,
+    paymentTransaction: group.paymentTransaction,
   }
 }
 
@@ -1171,29 +1387,18 @@ export async function placeMultiStoreCheckout(input: {
   prescriptionNumber?: string
   confirmSplit?: boolean
 }) {
-  const existing = await prisma.checkoutGroup.findUnique({
-    where: { idempotencyKey: input.idempotencyKey },
-    include: {
-      orders: {
-        include: {
-          items: true,
-          charges: true,
-          store: true,
-          rider: true,
-          paymentTransaction: true,
-        },
-      },
-      paymentTransaction: true,
-    },
-  })
+  const existing = await findCheckoutGroupByKey(input.idempotencyKey)
   if (existing) {
-    return {
-      checkoutGroupId: existing.id,
-      orders: existing.orders,
-      combinedTotal: existing.orders.reduce((sum, order) => sum + money(order.total), 0),
-      reused: true,
-      paymentTransaction: existing.paymentTransaction,
-    }
+    // Idempotency keys are global in storage, so replay must be owner-scoped.
+    assertCheckoutReplayOwner(existing, input.customerId)
+    return mapReusedCheckout(existing)
+  }
+
+  const replayExisting = async () => {
+    const group = await findCheckoutGroupByKey(input.idempotencyKey).catch(() => null)
+    if (!group) return null
+    assertCheckoutReplayOwner(group, input.customerId)
+    return mapReusedCheckout(group)
   }
 
   const addressId =
@@ -1224,15 +1429,26 @@ export async function placeMultiStoreCheckout(input: {
   let paymentLabel = input.paymentLabel
   let paymentStatus: 'paid' | 'unpaid' = isCod ? 'unpaid' : input.paymentStatus === 'unpaid' ? 'unpaid' : 'paid'
   let paymentTransactionId: string | undefined
+  let claimedPaymentAmount: number | null = null
 
   if (input.paymentTransactionId) {
-    const claimed = await claimPaymentForCheckout({
-      customerId: input.customerId,
-      paymentTransactionId: input.paymentTransactionId,
-      expectedAmount: plan.combinedTotal,
-      paymentLabel: input.paymentLabel,
-    })
+    let claimed: Awaited<ReturnType<typeof claimPaymentForCheckout>>
+    try {
+      claimed = await claimPaymentForCheckout({
+        customerId: input.customerId,
+        paymentTransactionId: input.paymentTransactionId,
+        expectedAmount: plan.combinedTotal,
+        paymentLabel: input.paymentLabel,
+      })
+    } catch (error) {
+      // A parallel retry with the same idempotency key may have committed the
+      // checkout and consumed the payment first; replay that group.
+      const replay = await replayExisting()
+      if (replay) return replay
+      throw error
+    }
     paymentTransactionId = claimed.txn.id
+    claimedPaymentAmount = money(claimed.txn.amount)
     paymentLabel = claimed.paymentLabel
     paymentStatus = 'paid'
   }
@@ -1254,23 +1470,37 @@ export async function placeMultiStoreCheckout(input: {
           addressJson: input.addressJson,
         },
       })
+      // Re-quote and re-allocate inside the transaction so the order totals
+      // match the authoritative promo validation/usage check under lock.
+      const freshPlan = await buildCheckoutPlan({
+        customerId: input.customerId,
+        deliveryType: input.deliveryType,
+        items: input.items,
+        promoCode: input.promoCode,
+        prescriptionNumber: input.prescriptionNumber,
+        addressId,
+        db: tx,
+      })
       const orders: Awaited<ReturnType<typeof placeOrder>>[] = []
       // Reserve one rider for the whole delivery when capacity permits.
       // If no rider can carry the group, leave every parcel unassigned for dispatch.
       let assignedRider: Awaited<ReturnType<typeof findAssignedRiderForStore>> = null
       if (input.deliveryType !== 'pickup') {
-        const preferred = await findAssignedRiderForStore(plan.stores[0]!.storeId)
+        const preferred = await findAssignedRiderForStore(freshPlan.stores[0]!.storeId)
         const candidates = await listAvailableNetworkRiders()
-        const eligible = candidates.filter((r) => r.activeOrderCount + plan.stores.length <= riderOrderCapacity())
+        const eligible = candidates.filter((r) => r.activeOrderCount + freshPlan.stores.length <= riderOrderCapacity())
         const candidate = eligible.find((r) => r.id === preferred?.id) ?? eligible[0]
         if (candidate) {
           const rider = await lockAvailableRider(tx, candidate.id)
           const active = await tx.order.count({ where: { riderId: candidate.id, deliveryType: { not: 'pickup' },
             status: { in: ['placed', 'preparing', 'ready_for_pickup', 'collected', 'out_for_delivery'] } } })
-          if (rider && active + plan.stores.length <= riderOrderCapacity()) assignedRider = rider
+          if (rider && active + freshPlan.stores.length <= riderOrderCapacity()) assignedRider = rider
         }
       }
-      for (const storePlan of plan.stores) {
+      for (const storePlan of freshPlan.stores) {
+        const allocatedDiscount = freshPlan.promo
+          ? (freshPlan.promo.discountByStore.get(storePlan.storeId) ?? 0)
+          : 0
         orders.push(await placeOrder({
           customerId: input.customerId,
           customerEmail: input.customerEmail,
@@ -1286,11 +1516,24 @@ export async function placeMultiStoreCheckout(input: {
           addressJson: input.addressJson,
           checkoutGroupId: group.id,
           items: storePlan.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
-          promoCode: input.promoCode,
+          promoOverride:
+            freshPlan.promo && Math.round(allocatedDiscount * 100) > 0
+              ? {
+                  promoId: freshPlan.promo.promoId,
+                  code: freshPlan.promo.code,
+                  discount: allocatedDiscount,
+                  recordRedemption: freshPlan.promo.recordRedemption,
+                }
+              : undefined,
           prescriptionNumber: input.prescriptionNumber,
         }, { tx, afterCommit, assignedRider }))
       }
       if (paymentTransactionId) {
+        if (claimedPaymentAmount != null) {
+          const actualCombinedTotal =
+            Math.round(orders.reduce((sum, order) => sum + money(order.total), 0) * 100) / 100
+          assertPaymentAmountMatches(claimedPaymentAmount, actualCombinedTotal)
+        }
         await tx.paymentTransaction.update({
           where: { id: paymentTransactionId }, data: { orderNumber: orders[0]?.number ?? '' },
         })
@@ -1299,6 +1542,12 @@ export async function placeMultiStoreCheckout(input: {
     }, { maxWait: 10000, timeout: 60000 })
   } catch (error) {
     if (paymentTransactionId) await releasePaymentClaim(paymentTransactionId).catch(() => undefined)
+    if (isUniqueConstraintViolation(error)) {
+      // Concurrent duplicate checkouts collide on CheckoutGroup.idempotencyKey;
+      // return the winner's committed group instead of failing the retry.
+      const replay = await replayExisting()
+      if (replay) return replay
+    }
     throw error
   }
 

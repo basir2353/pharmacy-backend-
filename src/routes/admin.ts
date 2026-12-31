@@ -7,6 +7,7 @@ import ExcelJS from 'exceljs'
 import { z } from 'zod'
 import type { ChargeKind, PercentBase, Prisma } from '@prisma/client'
 import { assertChargeRule } from '../domain/charges.js'
+import { DELIVERY_RADIUS_KM } from '../domain/deliveryArea.js'
 import { isPakistanCoordinate } from '../domain/pakistanLocation.js'
 import { isExpired, isValidExpiry, normalizeExpiry } from '../lib/expiry.js'
 import { HttpError, pageParams } from '../lib/http.js'
@@ -21,7 +22,16 @@ import {
   normalizeCurrencyCode,
   setActiveCurrencyCode,
 } from '../services/currency.js'
-import { normalizeMobileConfig } from '../services/mobileConfig.js'
+import {
+  isValidDeliveryRadiusKm,
+  normalizeMobileConfig,
+} from '../services/mobileConfig.js'
+import {
+  assertPromoUsable,
+  promoStoreIds,
+  promoUsage,
+  serializePromo,
+} from '../services/promos.js'
 import {
   listAdminCodSubmissions,
   listAdminDailySettlements,
@@ -3686,9 +3696,8 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
       mapLat: z.number().optional(),
       mapLng: z.number().optional(),
       city: z.string().trim().max(80).optional(),
+      area: z.string().trim().max(80).optional(),
       country: z.string().trim().max(80).optional(),
-      deliveryCities: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
-      maxDeliveryDistanceKm: z.number().positive().max(3000).nullable().optional(),
         standardDelivery: z.number().min(0).optional(),
         expressDelivery: z.number().min(0).optional(),
     }).parse(req.body)
@@ -3744,22 +3753,36 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           label: `Standard delivery (${tier.min}-${tier.max} km)`,
           amount: tier.standard,
           minDistanceKm: tier.min,
-          maxDistanceKm: tier.max,
+          maxDistanceKm: tier.max as number | null,
         },
         {
           type: 'express',
           label: `Express delivery (${tier.min}-${tier.max} km)`,
           amount: tier.express,
           minDistanceKm: tier.min,
-          maxDistanceKm: tier.max,
+          maxDistanceKm: tier.max as number | null,
         },
       ]),
+      {
+        type: 'standard',
+        label: 'Standard delivery (30.01+ km)',
+        amount: 300,
+        minDistanceKm: 30.01,
+        maxDistanceKm: null as number | null,
+      },
+      {
+        type: 'express',
+        label: 'Express delivery (30.01+ km)',
+        amount: 350,
+        minDistanceKm: 30.01,
+        maxDistanceKm: null as number | null,
+      },
       {
         type: 'pickup',
         label: 'Store pickup',
         amount: 0,
-        minDistanceKm: null,
-        maxDistanceKm: null,
+        minDistanceKm: null as number | null,
+        maxDistanceKm: null as number | null,
       },
     ]
 
@@ -3771,8 +3794,8 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
         name: body.name,
         address: body.address,
         city: body.city ?? '',
+        area: body.area ?? '',
         country: body.country?.trim() || 'Pakistan',
-        deliveryCities: body.deliveryCities ?? [],
         openUntil: body.openUntil,
         phone: body.phone ?? '',
         pharmacist: body.pharmacist ?? '',
@@ -3786,7 +3809,6 @@ adminRouter.post('/pharmacies', async (req, res, next) => {
           weeklyHours: body.weeklyHours ?? {},
           mapLat: body.mapLat,
           mapLng: body.mapLng,
-          maxDeliveryDistanceKm: body.maxDeliveryDistanceKm ?? 30,
         },
       })
 
@@ -3977,9 +3999,8 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
       mapLat: z.number().nullable().optional(),
       mapLng: z.number().nullable().optional(),
       city: z.string().trim().max(80).optional(),
+      area: z.string().trim().max(80).optional(),
       country: z.string().trim().max(80).optional(),
-      maxDeliveryDistanceKm: z.number().positive().max(3000).nullable().optional(),
-      deliveryCities: z.array(z.string().trim().min(1).max(80)).max(80).optional(),
       deliveryOptions: z
         .array(
           z.object({
@@ -4026,7 +4047,6 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         phone: true,
         address: true,
         name: true,
-        deliveryCities: true,
       },
     })
     if (!existing) {
@@ -4120,13 +4140,8 @@ adminRouter.patch('/pharmacies/:id', async (req, res, next) => {
         ...(body.mapLat !== undefined ? { mapLat: body.mapLat } : {}),
         ...(body.mapLng !== undefined ? { mapLng: body.mapLng } : {}),
         ...(body.city !== undefined ? { city: body.city } : {}),
+        ...(body.area !== undefined ? { area: body.area } : {}),
         ...(body.country !== undefined ? { country: body.country } : {}),
-        ...(body.maxDeliveryDistanceKm !== undefined
-          ? { maxDeliveryDistanceKm: body.maxDeliveryDistanceKm }
-          : {}),
-        ...(body.deliveryCities !== undefined
-          ? { deliveryCities: body.deliveryCities }
-          : {}),
         ...(body.lowStockThreshold != null
           ? { lowStockThreshold: body.lowStockThreshold }
           : {}),
@@ -4539,15 +4554,12 @@ adminRouter.get('/mobile-config', async (req, res, next) => {
     assertSuperAdmin(req.user!, 'Only Super Admin can view mobile app content')
     const setting = await prisma.setting.findUnique({ where: { id: 'default' } })
     const promos = await prisma.promoCode.findMany({ orderBy: { code: 'asc' } })
+    const serializedPromos = await Promise.all(
+      promos.map(async (promo) => serializePromo(promo, await promoUsage(promo.id))),
+    )
     res.json({
       config: normalizeMobileConfig(setting?.mobileConfig, setting?.currency),
-      promos: promos.map((promo) => ({
-        id: promo.id,
-        code: promo.code,
-        label: promo.label,
-        discount: money(promo.discount),
-        active: promo.active,
-      })),
+      promos: serializedPromos,
     })
   } catch (error) {
     next(error)
@@ -4573,6 +4585,15 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 
     const currentConfig = normalizeMobileConfig(existing?.mobileConfig, existing?.currency)
     const incoming = body.config as Record<string, unknown>
+    if (
+      Object.prototype.hasOwnProperty.call(incoming, 'deliveryRadiusKm') &&
+      !isValidDeliveryRadiusKm(incoming.deliveryRadiusKm)
+    ) {
+      throw new HttpError(
+        400,
+        `Delivery radius must be greater than 0 and at most ${DELIVERY_RADIUS_KM} km`,
+      )
+    }
     // Currency is owned only by PUT /admin/currency â€” never overwrite it from Mobile App saves.
     const systemCurrency = normalizeCurrencyCode(existing?.currency)
 
@@ -4625,6 +4646,41 @@ adminRouter.put('/mobile-config', async (req, res, next) => {
 })
 
 /* Admin promo code management: discount is a fixed monetary amount */
+const promoDateField = z
+  .string()
+  .trim()
+  .refine((value) => !Number.isNaN(Date.parse(value)), 'Enter a valid date')
+  .transform((value) => new Date(value))
+
+const promoRestrictionShape = {
+  startsAt: promoDateField.nullable().optional(),
+  endsAt: promoDateField.nullable().optional(),
+  maxUses: z.number().int().positive().nullable().optional(),
+  perCustomerLimit: z.number().int().positive().nullable().optional(),
+  storeIds: z.array(z.string().trim().min(1)).max(200).nullable().optional(),
+}
+
+function normalizePromoStoreIds(storeIds: string[] | null | undefined): string[] {
+  return [...new Set(storeIds ?? [])]
+}
+
+async function assertPromoStoreIdsExist(storeIds: string[]) {
+  if (!storeIds.length) return
+  const found = await prisma.store.findMany({
+    where: { id: { in: storeIds } },
+    select: { id: true },
+  })
+  if (found.length !== storeIds.length) {
+    throw new HttpError(400, 'One or more selected stores were not found')
+  }
+}
+
+function assertPromoDateRange(startsAt: Date | null, endsAt: Date | null) {
+  if (startsAt && endsAt && endsAt.getTime() <= startsAt.getTime()) {
+    throw new HttpError(400, 'Promo end date must be after the start date')
+  }
+}
+
 adminRouter.post('/promos', async (req, res, next) => {
   try {
     if (req.user!.role !== 'ADMIN') {
@@ -4635,9 +4691,15 @@ adminRouter.post('/promos', async (req, res, next) => {
       code: z.string().trim().min(1).max(40),
       label: z.string().trim().min(1).max(120),
       discount: z.number().finite().nonnegative(),
+      ...promoRestrictionShape,
     }).parse(req.body)
 
     const code = body.code.toUpperCase()
+    const startsAt = body.startsAt ?? null
+    const endsAt = body.endsAt ?? null
+    assertPromoDateRange(startsAt, endsAt)
+    const storeIds = normalizePromoStoreIds(body.storeIds)
+    await assertPromoStoreIdsExist(storeIds)
 
     const existing = await prisma.promoCode.findUnique({
       where: { code },
@@ -4654,6 +4716,11 @@ adminRouter.post('/promos', async (req, res, next) => {
         label: body.label,
         discount: dec(body.discount),
         active: true,
+        startsAt,
+        endsAt,
+        maxUses: body.maxUses ?? null,
+        perCustomerLimit: body.perCustomerLimit ?? null,
+        storeIds: storeIds as Prisma.InputJsonValue,
       },
     })
 
@@ -4661,18 +4728,18 @@ adminRouter.post('/promos', async (req, res, next) => {
       actorId: req.user!.id,
       action: 'promo.created',
       detail: `Created promo code ${promo.code}`,
-      meta: { promoId: promo.id, discount: body.discount },
-    })
-
-    res.status(201).json({
-      promo: {
-        id: promo.id,
-        code: promo.code,
-        label: promo.label,
-        discount: money(promo.discount),
-        active: promo.active,
+      meta: {
+        promoId: promo.id,
+        discount: body.discount,
+        startsAt: startsAt?.toISOString() ?? null,
+        endsAt: endsAt?.toISOString() ?? null,
+        maxUses: promo.maxUses,
+        perCustomerLimit: promo.perCustomerLimit,
+        storeIds,
       },
     })
+
+    res.status(201).json({ promo: serializePromo(promo, 0) })
   } catch (error) {
     next(zodFail(error))
   }
@@ -4686,12 +4753,22 @@ adminRouter.patch('/promos/:id', async (req, res, next) => {
 
     const body = z.object({
       label: z.string().trim().min(1).max(120).optional(),
-      discount: z.number().min(0).optional(),
+      discount: z.number().finite().min(0).optional(),
       active: z.boolean().optional(),
+      ...promoRestrictionShape,
     }).parse(req.body)
 
-    if (body.label == null && body.discount == null && body.active == null) {
-      throw new HttpError(400, 'Provide a label, discount, or active flag to update')
+    if (
+      body.label == null &&
+      body.discount == null &&
+      body.active == null &&
+      body.startsAt === undefined &&
+      body.endsAt === undefined &&
+      body.maxUses === undefined &&
+      body.perCustomerLimit === undefined &&
+      body.storeIds === undefined
+    ) {
+      throw new HttpError(400, 'Provide a label, discount, active flag, or promo restriction to update')
     }
 
     const existing = await prisma.promoCode.findUnique({
@@ -4702,12 +4779,29 @@ adminRouter.patch('/promos/:id', async (req, res, next) => {
       throw new HttpError(404, 'Promo code not found')
     }
 
+    const nextStartsAt = body.startsAt !== undefined ? body.startsAt : existing.startsAt
+    const nextEndsAt = body.endsAt !== undefined ? body.endsAt : existing.endsAt
+    assertPromoDateRange(nextStartsAt, nextEndsAt)
+
+    let nextStoreIds: string[] | undefined
+    if (body.storeIds !== undefined) {
+      nextStoreIds = normalizePromoStoreIds(body.storeIds)
+      await assertPromoStoreIdsExist(nextStoreIds)
+    }
+
     const promo = await prisma.promoCode.update({
       where: { id: existing.id },
       data: {
         ...(body.label != null ? { label: body.label } : {}),
         ...(body.discount != null ? { discount: dec(body.discount) } : {}),
         ...(body.active != null ? { active: body.active } : {}),
+        ...(body.startsAt !== undefined ? { startsAt: body.startsAt } : {}),
+        ...(body.endsAt !== undefined ? { endsAt: body.endsAt } : {}),
+        ...(body.maxUses !== undefined ? { maxUses: body.maxUses } : {}),
+        ...(body.perCustomerLimit !== undefined ? { perCustomerLimit: body.perCustomerLimit } : {}),
+        ...(nextStoreIds !== undefined
+          ? { storeIds: nextStoreIds as Prisma.InputJsonValue }
+          : {}),
       },
     })
 
@@ -4720,16 +4814,15 @@ adminRouter.patch('/promos/:id', async (req, res, next) => {
         label: promo.label,
         discount: money(promo.discount),
         active: promo.active,
+        startsAt: promo.startsAt?.toISOString() ?? null,
+        endsAt: promo.endsAt?.toISOString() ?? null,
+        maxUses: promo.maxUses,
+        perCustomerLimit: promo.perCustomerLimit,
+        storeIds: promoStoreIds(promo),
       },
     })
 
-    res.json({
-      id: promo.id,
-      code: promo.code,
-      label: promo.label,
-      discount: money(promo.discount),
-      active: promo.active,
-    })
+    res.json(serializePromo(promo, await promoUsage(promo.id)))
   } catch (error) {
     next(zodFail(error))
   }
@@ -4761,6 +4854,82 @@ adminRouter.delete('/promos/:id', async (req, res, next) => {
     })
 
     res.status(204).end()
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/promos/:id/redemptions', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an administrator can view promo usage')
+    }
+    const promo = await prisma.promoCode.findUnique({ where: { id: req.params.id } })
+    if (!promo) throw new HttpError(404, 'Promo code not found')
+
+    const [used, aggregate, rows] = await Promise.all([
+      promoUsage(promo.id),
+      prisma.promoRedemption.aggregate({
+        _sum: { discount: true },
+        where: { promoId: promo.id, order: { status: { not: 'cancelled' } } },
+      }),
+      prisma.promoRedemption.findMany({
+        where: { promoId: promo.id },
+        include: { order: { select: { number: true, status: true } } },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    ])
+
+    res.json({
+      promo: serializePromo(promo, used),
+      used,
+      totalDiscount: Math.round(money(aggregate._sum.discount ?? 0) * 100) / 100,
+      items: rows.map((row) => ({
+        id: row.id,
+        orderNumber: row.order.number,
+        orderStatus: row.order.status,
+        counted: row.order.status !== 'cancelled',
+        customerId: row.customerId,
+        discount: money(row.discount),
+        createdAt: row.createdAt.toISOString(),
+      })),
+    })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.get('/promos/:id/check', async (req, res, next) => {
+  try {
+    if (req.user!.role !== 'ADMIN') {
+      throw new HttpError(403, 'Only an administrator can test promo codes')
+    }
+    const storeId = typeof req.query.storeId === 'string' ? req.query.storeId.trim() : ''
+    if (!storeId) throw new HttpError(400, 'Choose a store to test this promo')
+    const promo = await prisma.promoCode.findUnique({ where: { id: req.params.id } })
+    if (!promo) throw new HttpError(404, 'Promo code not found')
+    const store = await prisma.store.findUnique({
+      where: { id: storeId },
+      select: { id: true },
+    })
+    if (!store) throw new HttpError(404, 'Store not found')
+
+    try {
+      await assertPromoUsable(promo, { storeId })
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return res.json({
+          eligible: false,
+          reason: error.message,
+          code: error.code,
+          discount: money(promo.discount),
+        })
+      }
+      throw error
+    }
+
+    res.json({ eligible: true, discount: money(promo.discount), code: promo.code })
   } catch (error) {
     next(error)
   }

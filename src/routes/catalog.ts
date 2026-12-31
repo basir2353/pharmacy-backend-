@@ -10,16 +10,14 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { optionalAuth, requireAuth, requireRole } from '../middleware/auth.js'
 import { isSellable, mapCatalogProduct } from '../services/catalogMap.js'
-import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
-import {
-  isCustomerListableStore,
-  parseDeliveryCities,
-} from '../domain/pakistanLocation.js'
+import { resolveStoreCity } from '../domain/deliveryArea.js'
+import { isCustomerListableStore } from '../domain/pakistanLocation.js'
 import { filterStoresAvailableToCustomer } from '../services/availableStores.js'
 import { getStoreOrderEligibility } from '../domain/storeAvailability.js'
 import { money } from '../services/money.js'
 import { notifyScanSafetyAlert } from '../services/notifications.js'
 import { normalizeMobileConfig } from '../services/mobileConfig.js'
+import { assertPromoUsable } from '../services/promos.js'
 import { sellableStock } from '../services/inventory.js'
 import { findMedicineAlternatives } from '../services/medicineAlternatives.js'
 import { lookupProductByCode } from '../services/masterData.js'
@@ -71,7 +69,7 @@ catalogRouter.get('/mobile-config', async (_req, res, next) => {
   }
 })
 
-catalogRouter.get('/promos/validate', async (req, res, next) => {
+catalogRouter.get('/promos/validate', optionalAuth, async (req, res, next) => {
   try {
     const code = String(req.query.code ?? '').trim().toUpperCase()
 
@@ -86,6 +84,15 @@ catalogRouter.get('/promos/validate', async (req, res, next) => {
     if (!promo) {
       return res.status(404).json({ message: 'Promo code not found' })
     }
+
+    const storeId =
+      typeof req.query.storeId === 'string' && req.query.storeId.trim()
+        ? req.query.storeId.trim()
+        : undefined
+    // Customers signed in receive per-customer limit validation; guests still
+    // get schedule, store (when supplied) and global usage validation.
+    const customerId = req.user?.role === 'CUSTOMER' ? req.user.id : undefined
+    await assertPromoUsable(promo, { storeId, customerId })
 
     res.json({
       code: promo.code,
@@ -103,9 +110,8 @@ function mapStoreCatalogPayload(
     code: string
     name: string
     address: string
+    area?: string | null
     country: string | null
-    deliveryCities?: unknown
-    maxDeliveryDistanceKm: number | null
     openUntil: string
     rating: number
     phone: string
@@ -129,7 +135,7 @@ function mapStoreCatalogPayload(
       perKmRate: unknown
     }>
   },
-  extras?: { deliveryDistanceKm?: number | null; available?: boolean },
+  extras?: { deliveryDistanceKm?: number | null; available?: boolean; reason?: string | null },
 ) {
   const eligibility = getStoreOrderEligibility(store)
   return {
@@ -138,9 +144,8 @@ function mapStoreCatalogPayload(
     name: store.name,
     address: store.address,
     city: resolveStoreCity(store),
+    area: store.area ?? '',
     country: store.country || '',
-    deliveryCities: parseDeliveryCities(store.deliveryCities),
-    maxDeliveryDistanceKm: store.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
     openUntil: store.openUntil,
     rating: store.rating,
     phone: store.phone,
@@ -152,6 +157,7 @@ function mapStoreCatalogPayload(
     acceptingOrders: store.acceptingOrders,
     deliveryDistanceKm: extras?.deliveryDistanceKm ?? null,
     available: extras?.available ?? true,
+    deliveryUnavailableReason: extras?.reason ?? null,
     orderEligible: eligibility.eligible,
     orderEligibilityReason: eligibility.reason,
     weeklyHours: store.weeklyHours ?? {},
@@ -224,16 +230,20 @@ catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
       : storesRaw.filter((store) => isCustomerListableStore(store))
 
     if (q) {
-      stores = stores.filter((store) => {
-        const cities = parseDeliveryCities(store.deliveryCities).join(' ')
-        return [store.name, store.address, store.city, store.pharmacist, store.phone, store.code, cities]
+      stores = stores.filter((store) =>
+        [store.name, store.address, store.city, store.area, store.pharmacist, store.phone, store.code]
           .filter(Boolean)
-          .some((value) => String(value).toLowerCase().includes(q))
-      })
+          .some((value) => String(value).toLowerCase().includes(q)),
+      )
     }
 
     const visible = isStaff
-      ? stores.map((store) => ({ ...store, deliveryDistanceKm: null as number | null, available: true }))
+      ? stores.map((store) => ({
+          ...store,
+          deliveryDistanceKm: null as number | null,
+          available: true,
+          reason: null as string | null,
+        }))
       : await filterStoresAvailableToCustomer(stores, {
           customerId: req.user?.id,
           addressId,
@@ -248,6 +258,7 @@ catalogRouter.get('/stores', optionalAuth, async (req, res, next) => {
       return mapStoreCatalogPayload(source, {
         deliveryDistanceKm: store.deliveryDistanceKm,
         available: store.available,
+        reason: store.reason ?? null,
       })
     })
 
@@ -306,6 +317,7 @@ catalogRouter.get('/stores/:id', optionalAuth, async (req, res, next) => {
 
     let deliveryDistanceKm: number | null = null
     let available = true
+    let reason: string | null = null
     if (!isStaff) {
       const [matched] = await filterStoresAvailableToCustomer([store], {
         customerId: req.user?.id,
@@ -317,12 +329,14 @@ catalogRouter.get('/stores/:id', optionalAuth, async (req, res, next) => {
       })
       deliveryDistanceKm = matched?.deliveryDistanceKm ?? null
       available = matched?.available ?? false
+      reason = matched?.reason ?? null
     }
 
     res.json({
       store: mapStoreCatalogPayload(store, {
         deliveryDistanceKm,
         available,
+        reason,
       }),
     })
   } catch (error) {
@@ -1013,15 +1027,25 @@ catalogRouter.post('/scan/analyze', optionalAuth, scanAnalyzeRateLimit(), (req, 
     }
   })
 })
-catalogRouter.get('/products/:id/availability', async (req, res, next) => {
+catalogRouter.get('/products/:id/availability', optionalAuth, async (req, res, next) => {
   try {
+    const productId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id
     const product = await prisma.product.findUnique({
-      where: { id: req.params.id },
+      where: { id: productId },
     })
 
     if (!product) {
       throw new HttpError(404, 'Product not found')
     }
+
+    const addressId = String(req.query.addressId ?? '').trim() || undefined
+    const latitudeRaw = String(req.query.lat ?? '').trim()
+    const longitudeRaw = String(req.query.lng ?? '').trim()
+    const latitude = latitudeRaw ? Number(latitudeRaw) : null
+    const longitude = longitudeRaw ? Number(longitudeRaw) : null
+    const country = String(req.query.country ?? '').trim() || undefined
 
     const rows = await prisma.product.findMany({
       where: {
@@ -1039,32 +1063,50 @@ catalogRouter.get('/products/:id/availability', async (req, res, next) => {
       orderBy: { price: 'asc' },
     })
 
+    const candidates = rows.filter((row) => {
+      if (!isCustomerListableStore(row.store)) return false
+      return getStoreOrderEligibility(row.store).eligible
+    })
+
+    const deliveryMatches = await filterStoresAvailableToCustomer(
+      candidates.map((row) => row.store),
+      {
+        customerId: req.user?.id,
+        addressId,
+        latitude: Number.isFinite(latitude) ? latitude : null,
+        longitude: Number.isFinite(longitude) ? longitude : null,
+        country: country ?? null,
+      },
+    )
+    const deliverableStoreIds = new Set(
+      deliveryMatches.filter((store) => store.available).map((store) => store.id),
+    )
+
     const stores = (
       await Promise.all(
-        rows.map(async (row) => {
-          if (!isCustomerListableStore(row.store)) return null
-          const eligibility = getStoreOrderEligibility(row.store)
-          if (!eligibility.eligible) return null
-          const stock = await sellableStock(row.id)
+        candidates
+          .filter((row) => deliverableStoreIds.has(row.storeId))
+          .map(async (row) => {
+            const stock = await sellableStock(row.id)
 
-          return {
-            productId: row.id,
-            storeId: row.storeId,
-            storeName: row.store.name,
-            address: row.store.address,
-            openUntil: row.store.openUntil,
-            price: money(row.price),
-            stock,
-            inStock: stock > 0,
-            expired: stock <= 0 && isExpired(row.expiry),
-            expiry: row.expiry,
-            batch: row.batch,
-            orderEligible: true as const,
-            orderEligibilityReason: null as string | null,
-          }
-        }),
+            return {
+              productId: row.id,
+              storeId: row.storeId,
+              storeName: row.store.name,
+              address: row.store.address,
+              openUntil: row.store.openUntil,
+              price: money(row.price),
+              stock,
+              inStock: stock > 0,
+              expired: stock <= 0 && isExpired(row.expiry),
+              expiry: row.expiry,
+              batch: row.batch,
+              orderEligible: true as const,
+              orderEligibilityReason: null as string | null,
+            }
+          }),
       )
-    ).filter((row): row is NonNullable<typeof row> => row != null)
+    )
 
     res.json({
       sku: product.sku,

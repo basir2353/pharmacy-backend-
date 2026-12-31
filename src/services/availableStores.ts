@@ -1,37 +1,10 @@
-import {
-  DEFAULT_MAX_DELIVERY_DISTANCE_KM,
-  validateDeliveryCity,
-} from '../domain/deliveryArea.js'
+import { validateDeliveryCity } from '../domain/deliveryArea.js'
+import { isPakistanCoordinate } from '../domain/pakistanLocation.js'
 import { prisma } from '../lib/prisma.js'
+import { mapWithConcurrency } from './asyncUtils.js'
 import { getDeliveryDistanceKm } from './distance.js'
 import { formatAddressLine } from './geocode.js'
-
-type StoreRow = {
-  id: string
-  code: string
-  name: string
-  address: string
-  city: string
-  country: string
-  deliveryCities?: unknown
-  maxDeliveryDistanceKm: number | null
-  openUntil: string
-  rating: number
-  phone: string
-  pharmacist: string
-  mapLat: number | null
-  mapLng: number | null
-  chargeRules: Array<{
-    id: string
-    label: string
-    mode: string
-    amount: number | string | { toString(): string }
-    deliveryType: string | null
-    minDistanceKm: number | null
-    maxDistanceKm: number | null
-    perKmRate: number | string | { toString(): string } | null
-  }>
-}
+import { getDeliveryRadiusKm } from './mobileConfig.js'
 
 export type AvailableStoreContext = {
   customerId?: string
@@ -43,6 +16,19 @@ export type AvailableStoreContext = {
   line?: string | null
 }
 
+type DeliveryCandidateStore = {
+  id: string
+  name: string
+  address: string
+  city: string | null
+  country: string | null
+  mapLat: number | null
+  mapLng: number | null
+}
+
+const MISSING_COORDS_REASON =
+  'Outside delivery area: confirm a map pin for your delivery address.'
+
 /**
  * Pure delivery-range decision used by catalog browse listing.
  * Out-of-range stores stay visible with available=false so "open" status
@@ -50,14 +36,11 @@ export type AvailableStoreContext = {
  */
 export function decideStoreDeliveryAvailability(input: {
   storeName: string
-  storeCity: string
-  storeAddress: string
-  storeCountry: string
-  deliveryCities?: unknown
-  maxDeliveryDistanceKm: number | null
-  customerCity?: string | null
+  storeCity?: string | null
+  storeAddress?: string | null
+  storeCountry?: string | null
+  deliveryRadiusKm?: number | null
   customerCountry?: string | null
-  customerLine?: string | null
   distanceKm: number | null
 }): { available: boolean; maxDistanceKm: number; reason?: string } {
   const area = validateDeliveryCity({
@@ -65,11 +48,8 @@ export function decideStoreDeliveryAvailability(input: {
     storeCity: input.storeCity,
     storeAddress: input.storeAddress,
     storeCountry: input.storeCountry,
-    deliveryCities: input.deliveryCities,
-    maxDeliveryDistanceKm: input.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
-    customerCity: input.customerCity,
+    deliveryRadiusKm: input.deliveryRadiusKm,
     customerCountry: input.customerCountry,
-    customerLine: input.customerLine,
     distanceKm: input.distanceKm,
   })
 
@@ -102,9 +82,22 @@ async function resolveCustomerLocation(input: AvailableStoreContext) {
         }),
       }
     }
+    // A specific selected address id that cannot be resolved must fail closed,
+    // never silently fall back to another saved address or device coords.
+    return {
+      latitude: null,
+      longitude: null,
+      city: null,
+      country: null,
+      line: null,
+    }
   }
 
-  if (input.customerId && (input.latitude == null || input.longitude == null)) {
+  if (
+    !input.addressId &&
+    input.customerId &&
+    (input.latitude == null || input.longitude == null)
+  ) {
     const fallback = await prisma.customerAddress.findFirst({
       where: { customerId: input.customerId },
       orderBy: [{ isDefault: 'desc' }, { id: 'asc' }],
@@ -137,34 +130,47 @@ async function resolveCustomerLocation(input: AvailableStoreContext) {
   }
 }
 
-export async function filterStoresAvailableToCustomer(
-  stores: StoreRow[],
+export async function filterStoresAvailableToCustomer<T extends DeliveryCandidateStore>(
+  stores: T[],
   input: AvailableStoreContext,
-): Promise<Array<StoreRow & { deliveryDistanceKm: number | null; available: boolean }>> {
+): Promise<
+  Array<
+    T & {
+      deliveryDistanceKm: number | null
+      available: boolean
+      reason: string | null
+    }
+  >
+> {
+  const deliveryRadiusKm = await getDeliveryRadiusKm()
   const location = await resolveCustomerLocation(input)
-  const hasCoords =
-    location.latitude != null &&
-    location.longitude != null &&
-    Number.isFinite(location.latitude) &&
-    Number.isFinite(location.longitude)
+  const hasValidCustomerCoords = isPakistanCoordinate(
+    location.latitude,
+    location.longitude,
+  )
 
-  // Without a delivery place, browse all known stores (open/closed shown via
-  // orderEligible separately). Prefer filtering strictly when we know where
-  // the customer is — but never hide open stores from the browse list.
-  if (!hasCoords && !location.city && !location.line) {
-    return stores.map((store) => ({ ...store, deliveryDistanceKm: null, available: true }))
+  // Without a verifiable delivery location every store stays browsable but
+  // fails closed for delivery eligibility.
+  if (!hasValidCustomerCoords) {
+    return stores
+      .map((store) => ({
+        ...store,
+        deliveryDistanceKm: null,
+        available: false,
+        reason: MISSING_COORDS_REASON,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name))
   }
 
-  const results: Array<StoreRow & { deliveryDistanceKm: number | null; available: boolean }> = []
-
-  for (const store of stores) {
+  const results = await mapWithConcurrency(stores, 4, async (store) => {
     let distanceKm: number | null = null
+    const hasValidStoreCoords = isPakistanCoordinate(store.mapLat, store.mapLng)
 
-    if (hasCoords && store.mapLat != null && store.mapLng != null) {
+    if (hasValidStoreCoords) {
       try {
         distanceKm = await getDeliveryDistanceKm({
-          fromLat: store.mapLat,
-          fromLng: store.mapLng,
+          fromLat: store.mapLat!,
+          fromLng: store.mapLng!,
           toLat: location.latitude!,
           toLng: location.longitude!,
         })
@@ -178,20 +184,18 @@ export async function filterStoresAvailableToCustomer(
       storeCity: store.city,
       storeAddress: store.address,
       storeCountry: store.country,
-      deliveryCities: store.deliveryCities,
-      maxDeliveryDistanceKm: store.maxDeliveryDistanceKm,
-      customerCity: location.city,
+      deliveryRadiusKm,
       customerCountry: location.country,
-      customerLine: location.line,
       distanceKm,
     })
 
-    results.push({
+    return {
       ...store,
       deliveryDistanceKm: distanceKm,
       available: decision.available,
-    })
-  }
+      reason: decision.available ? null : decision.reason || 'Outside delivery area',
+    }
+  })
 
   return results.sort((a, b) => {
     // Deliverable stores first, then nearest, then name.

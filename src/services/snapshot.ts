@@ -7,7 +7,7 @@ import { ensureInventoryNotices } from './inventoryAlerts.js'
 import { buildCurrencyConfig, formatAppMoney, normalizeCurrencyCode } from './currency.js'
 import { normalizeMobileConfig } from './mobileConfig.js'
 import { money } from './money.js'
-import { DEFAULT_MAX_DELIVERY_DISTANCE_KM, resolveStoreCity } from '../domain/deliveryArea.js'
+import { resolveEffectiveMaxDeliveryKm, resolveStoreCity } from '../domain/deliveryArea.js'
 
 function careTiers(currencyCode: unknown) {
   const amount = (value: number) => formatAppMoney(value, currencyCode, 0)
@@ -512,11 +512,12 @@ export async function buildSnapshot(actor: AuthUser) {
       name: store.name,
       address: store.address,
       city: resolveStoreCity(store),
+      area: store.area ?? '',
       country: store.country || '',
       deliveryCities: Array.isArray(store.deliveryCities)
         ? (store.deliveryCities as unknown[]).map((item) => String(item ?? '').trim()).filter(Boolean)
         : [],
-      maxDeliveryDistanceKm: store.maxDeliveryDistanceKm ?? DEFAULT_MAX_DELIVERY_DISTANCE_KM,
+      maxDeliveryDistanceKm: resolveEffectiveMaxDeliveryKm(store.maxDeliveryDistanceKm),
       openUntil: store.openUntil,
       weeklyHours: store.weeklyHours,
       closedDays: store.closedDays,

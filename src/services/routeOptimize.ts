@@ -1,5 +1,5 @@
 import { HttpError } from '../lib/http.js'
-import { haversineDistanceKm } from './distance.js'
+import { fetchOsrm, haversineDistanceKm } from './distance.js'
 
 export type RouteStopInput = {
   id: string
@@ -110,10 +110,7 @@ export async function optimizeDeliveryRoute(input: {
     '?source=first&roundtrip=false&overview=full&geometries=geojson'
 
   try {
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(8000),
-      headers: { Accept: 'application/json' },
-    })
+    const response = await fetchOsrm(url, 8000)
     if (!response.ok) {
       throw new Error(`Routing HTTP ${response.status}`)
     }

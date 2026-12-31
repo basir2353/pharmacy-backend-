@@ -552,6 +552,8 @@ model Store {
   name                  String
   address               String
   city                  String                  @default("")
+  /// Customer-facing area/neighbourhood within the city (e.g. Clifton, F-10).
+  area                  String                  @default("")
   country               String                  @default("")
   /// Admin-configured cities/areas this store delivers to (Pakistan-wide capable).
   /// Empty = local radius / same-city rules only — never implied nationwide.
@@ -992,7 +994,8 @@ model Product {
   onlineSale        Boolean            @default(true)
   published         Boolean            @default(true)
   rxRequired        Boolean            @default(false)
-  controlled        Boolean            @default(false)
+  /// Pharmacist-verified controlled-substance flag. Null = unclassified (pending pharmacist review).
+  controlled        Boolean?
   lowStockAlerts    Boolean            @default(true)
   lowStockThreshold Int?
   rating            Float              @default(0)
@@ -1972,6 +1975,7 @@ model Reminder {
   id             String    @id @default(cuid())
   customerId     String?
   customerName   String
+  /// Optional family member this reminder is for (empty = the account holder).
   familyMemberId String?
   familyMember   FamilyMember? @relation(fields: [familyMemberId, customerId], references: [id, ownerId], onDelete: Restrict)
   medicine       String
@@ -1987,9 +1991,6 @@ model Reminder {
    */
   kind           String    @default("dose")
   intervalDays   Int       @default(0)
-  /// Optional family member this reminder is for (empty = the account holder).
-  memberId       String?
-  memberName     String    @default("")
   nextFireAt     DateTime?
   lastNotifiedAt DateTime?
   createdAt      DateTime  @default(now())

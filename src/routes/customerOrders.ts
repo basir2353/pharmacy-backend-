@@ -12,7 +12,7 @@ import {
   pickupContactSchema,
   resolveCheckoutCoords,
 } from '../services/deliveryAddress.js'
-import { validateAddressTextVsGps } from '../services/deliveryAddressConsistency.js'
+import { checkoutRiderContact } from '../domain/checkoutPolicy.js'
 import { codPayload } from '../services/cod.js'
 import { getDeliveryOtpPublicStatus } from '../services/deliveryOtp.js'
 import { formatAppMoney, getActiveCurrencyConfig } from '../services/currency.js'
@@ -71,6 +71,55 @@ const checkoutSchema = z.object({
   recipientPhone: z.string().trim().max(40).optional(),
   addressLine: z.string().trim().max(240).optional(),
 })
+
+type CheckoutAddressFallback = {
+  recipientName?: string
+  recipientPhone?: string
+  addressLine?: string
+}
+
+export function parseCheckoutDeliveryAddress(
+  raw: Record<string, unknown>,
+  fallback: CheckoutAddressFallback = {},
+) {
+  const lineParts = String(fallback.addressLine ?? raw.line ?? '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  const textOr = (value: unknown, fallbackText: string, min = 2) => {
+    const text = String(value ?? '').trim()
+    return text.length >= min ? text : fallbackText
+  }
+  let cityGuess = lineParts.length >= 2 ? lineParts[lineParts.length - 1] : 'City'
+  if (/^[A-Z]{2}$/i.test(cityGuess) && lineParts.length >= 3) {
+    cityGuess = lineParts[lineParts.length - 2]
+  } else {
+    cityGuess = cityGuess.replace(/\s+[A-Z]{2}$/i, '').trim() || cityGuess
+  }
+  // Pad 1-character saved fields (e.g. area "d") so checkout is not blocked after card pay.
+  const pad = (value: unknown, fallbackText: string) => {
+    const text = String(value ?? '').trim()
+    if (!text) return fallbackText
+    return text.length >= 2 ? text : `${text}${fallbackText}`.slice(0, 80)
+  }
+  return assertDeliveryAddress(
+    deliveryAddressSchema.parse({
+      label: textOr(raw.label, 'Home', 1),
+      recipientName: textOr(raw.recipientName, textOr(fallback.recipientName, 'Customer')),
+      phone: textOr(raw.phone, textOr(fallback.recipientPhone, '+10000000000', 8), 8),
+      houseNo: textOr(raw.houseNo, 'N/A', 1),
+      street: pad(raw.street, lineParts[0] || fallback.addressLine || 'Address'),
+      area: pad(raw.area, 'Local area'),
+      city: pad(raw.city, cityGuess.length >= 2 ? cityGuess : 'City'),
+      state: raw.state,
+      country: raw.country,
+      landmark: String(raw.landmark ?? '').trim(),
+      deliveryInstructions: String(raw.deliveryInstructions ?? '').trim(),
+      ...resolveCheckoutCoords(raw),
+      isDefault: Boolean(raw.isDefault),
+    }),
+  )
+}
 
 export const customerOrderRouter = Router()
 customerOrderRouter.use(requireAuth, requireRole('CUSTOMER'))
@@ -199,53 +248,10 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
       recipientPhone = contact.phone
       addressLine = ''
     } else {
-      const raw = (body.address ?? {}) as Record<string, unknown>
-      const lineParts = String(body.addressLine ?? raw.line ?? '')
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean)
-      const textOr = (value: unknown, fallback: string, min = 2) => {
-        const text = String(value ?? '').trim()
-        return text.length >= min ? text : fallback
-      }
-      let cityGuess = lineParts.length >= 2 ? lineParts[lineParts.length - 1] : 'City'
-      if (/^[A-Z]{2}$/i.test(cityGuess) && lineParts.length >= 3) {
-        cityGuess = lineParts[lineParts.length - 2]
-      } else {
-        cityGuess = cityGuess.replace(/\s+[A-Z]{2}$/i, '').trim() || cityGuess
-      }
-      // Pad 1-character saved fields (e.g. area "d") so checkout is not blocked after card pay.
-      const pad = (value: unknown, fallback: string) => {
-        const text = String(value ?? '').trim()
-        if (!text) return fallback
-        return text.length >= 2 ? text : `${text}${fallback}`.slice(0, 80)
-      }
-      const address = assertDeliveryAddress(
-        deliveryAddressSchema.parse({
-          label: textOr(raw.label, 'Home', 1),
-          recipientName: textOr(raw.recipientName, textOr(body.recipientName, 'Customer')),
-          phone: textOr(raw.phone, textOr(body.recipientPhone, '+10000000000', 8), 8),
-          houseNo: textOr(raw.houseNo, 'N/A', 1),
-          street: pad(raw.street, lineParts[0] || body.addressLine || 'Address'),
-          area: pad(raw.area, 'Local area'),
-          city: pad(raw.city, cityGuess.length >= 2 ? cityGuess : 'City'),
-          landmark: String(raw.landmark ?? '').trim(),
-          deliveryInstructions: String(raw.deliveryInstructions ?? '').trim(),
-          ...resolveCheckoutCoords(raw),
-          isDefault: Boolean(raw.isDefault),
-        }),
+      const address = parseCheckoutDeliveryAddress(
+        (body.address ?? {}) as Record<string, unknown>,
+        body,
       )
-      const consistency = validateAddressTextVsGps({
-        city: address.city,
-        area: address.area,
-        line: address.line,
-        lat: address.lat,
-        lng: address.lng,
-      })
-      if (!consistency.ok) {
-        throw new HttpError(400, consistency.reason, consistency.code)
-      }
-
       recipientName = address.recipientName
       recipientPhone = address.phone
       addressLine = address.line
@@ -296,8 +302,7 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
         recipientName: order.recipientName,
         recipientPhone: order.recipientPhone,
         addressLine: order.addressLine,
-        riderName: null,
-        riderPhone: null,
+        ...checkoutRiderContact(order),
       })),
     })
   } catch (error) {

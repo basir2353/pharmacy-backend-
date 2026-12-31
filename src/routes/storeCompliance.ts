@@ -55,6 +55,7 @@ const optionalText = (max: number) => z.string().trim().max(max).optional()
 
 const complianceInput = z.object({
   city: optionalText(80),
+  area: optionalText(80),
   country: optionalText(60),
   ownerName: optionalText(120),
   ownerCnic: z
@@ -108,6 +109,7 @@ function mapStore(store: Awaited<ReturnType<typeof loadStore>>) {
     storeId: store.id,
     name: store.name,
     city: store.city,
+    area: store.area ?? '',
     country: store.country,
     mapLat: store.mapLat,
     mapLng: store.mapLng,
@@ -157,6 +159,7 @@ storeComplianceRouter.put('/:storeId', async (req, res, next) => {
       where: { id: store.id },
       data: {
         city: body.city,
+        area: body.area,
         country: body.country,
         mapLat: body.mapLat,
         mapLng: body.mapLng,
