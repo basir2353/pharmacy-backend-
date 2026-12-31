@@ -2,16 +2,15 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { HttpError } from '../lib/http.js'
 import { isWithinPakistan } from '../lib/pakistanBoundary.js'
-import { isPakistanCountry, normalizePakistanPhone, normalizePakistanRegion } from '../lib/pakistanAddress.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import {
-  GeocoderUnavailableError,
+  formatAddressLine as formatStructuredLine,
   geocodeStructuredAddress,
   reverseGeocode,
   searchPlaces,
 } from '../services/geocode.js'
-import { assertDeliveryAddress, deliveryAddressSchema } from '../services/deliveryAddress.js'
+import { formatAddressLine as formatCustomerLine } from '../services/deliveryAddress.js'
 
 const addressInput = z.object({
   label: z.string().trim().min(1).max(40),
@@ -80,31 +79,39 @@ function mapAddress(item: AddressRow) {
   }
 }
 
+const PAKISTAN_REGIONS = [
+  'Punjab',
+  'Sindh',
+  'Khyber Pakhtunkhwa',
+  'Balochistan',
+  'Islamabad Capital Territory',
+  'Gilgit-Baltistan',
+  'Azad Jammu & Kashmir',
+] as const
+
+function normalizePakistanRegion(value: string): string | null {
+  const normalized = value.trim().toLowerCase()
+  return PAKISTAN_REGIONS.find((region) => region.toLowerCase() === normalized) ?? null
+}
+
+function normalizePakistanPhone(value: string): string | null {
+  let digits = value.replace(/\D/g, '')
+  if (digits.startsWith('0092')) digits = digits.slice(2)
+  if (digits.startsWith('92')) digits = digits.slice(2)
+  if (/^3\d{9}$/.test(digits)) digits = `0${digits}`
+  return /^03\d{9}$/.test(digits) ? digits : null
+}
+
+function isPakistanCountry(value: string): boolean {
+  const normalized = value.trim().toLowerCase()
+  return !normalized || ['pk', 'pakistan', 'pak'].includes(normalized)
+}
+
 function isPakistanPlace(place: { country?: string; latitude: number; longitude: number }): boolean {
   return Boolean(
     place.country?.trim().toLowerCase() === 'pakistan' &&
     isWithinPakistan(place.latitude, place.longitude),
   )
-}
-
-export type GeocoderAction = 'search' | 'reverse' | 'save'
-
-/** Convert a geocoder outage into a retryable HTTP error without leaking internals. */
-export function geocoderHttpError(error: unknown, action: GeocoderAction): unknown {
-  if (!(error instanceof GeocoderUnavailableError)) return error
-  const timedOut = error.reason === 'timeout'
-  const message = timedOut
-    ? action === 'search'
-      ? 'Address search timed out. Check your connection and try again.'
-      : action === 'reverse'
-        ? 'Address lookup timed out. Check your connection and try again.'
-        : 'Address verification timed out. Check your connection and try again.'
-    : action === 'search'
-      ? 'Address search is temporarily unavailable. Please try again.'
-      : action === 'reverse'
-        ? 'Address lookup is temporarily unavailable. Please try again.'
-        : 'Address verification is temporarily unavailable. Please try again.'
-  return new HttpError(503, message, timedOut ? 'GEOCODER_TIMEOUT' : 'GEOCODER_UNAVAILABLE')
 }
 
 function resolveCoords(body: z.infer<typeof addressInput>) {
@@ -113,59 +120,16 @@ function resolveCoords(body: z.infer<typeof addressInput>) {
   return { latitude, longitude }
 }
 
-const ADDRESS_PLACEHOLDERS = new Set(['n/a', 'local area'])
-
-type CustomerAddressSnapshot = {
-  label: string
-  recipientName: string
-  phone: string
-  houseNo: string
-  street: string
-  area: string
-  city: string
-  state: string
-  country: string
-  landmark?: string
-  deliveryInstructions?: string
-  latitude: number | null
-  longitude: number | null
-}
-
-/** Validate a complete delivery address before a create or update is persisted. */
-export function validateCustomerAddress(input: CustomerAddressSnapshot) {
-  const parsed = deliveryAddressSchema.parse({
-    label: input.label,
-    recipientName: input.recipientName,
-    phone: input.phone,
-    houseNo: input.houseNo,
-    street: input.street,
-    area: input.area,
-    city: input.city,
-    state: input.state,
-    country: input.country,
-    landmark: input.landmark ?? '',
-    deliveryInstructions: input.deliveryInstructions ?? '',
-    lat: input.latitude,
-    lng: input.longitude,
-  })
-  const requiredFields: Array<[string, string]> = [
-    ['recipient name', parsed.recipientName],
-    ['house or flat number', parsed.houseNo],
-    ['street', parsed.street],
-    ['area', parsed.area],
-    ['city', parsed.city],
-  ]
-  for (const [label, value] of requiredFields) {
-    if (ADDRESS_PLACEHOLDERS.has(value.trim().toLowerCase())) {
-      throw new HttpError(400, `Enter the actual ${label}`)
-    }
+/** When the pin is inside Karachi metro, keep city usable for delivery-area matching. */
+function normalizeCityForPin(city: string, latitude: number | null, longitude: number | null) {
+  if (latitude == null || longitude == null) return city
+  const inKarachi = latitude >= 24.7 && latitude <= 25.2 && longitude >= 66.8 && longitude <= 67.4
+  if (!inKarachi) return city
+  const trimmed = city.trim()
+  if (!trimmed || trimmed.length < 3 || !/karachi/i.test(trimmed)) {
+    return 'Karachi'
   }
-  const address = assertDeliveryAddress(parsed)
-  const { lat, lng } = address
-  if (lat == null || lng == null) {
-    throw new HttpError(400, 'A verified map location within Pakistan is required')
-  }
-  return { ...address, lat, lng }
+  return city
 }
 
 export const addressRouter = Router()
@@ -182,7 +146,7 @@ addressRouter.get('/search', async (req, res, next) => {
     const places = results.filter((place) => isPakistanPlace(place))
     res.json({ places: places.slice(0, 6) })
   } catch (error) {
-    next(geocoderHttpError(error, 'search'))
+    next(error)
   }
 })
 
@@ -200,7 +164,7 @@ addressRouter.get('/reverse', async (req, res, next) => {
     const place = result && isPakistanPlace(result) ? result : null
     res.json({ place })
   } catch (error) {
-    next(geocoderHttpError(error, 'reverse'))
+    next(error)
   }
 })
 
@@ -238,12 +202,37 @@ addressRouter.post('/', async (req, res, next) => {
     }
     const phone = normalizedPhone
     const deliveryInstructions = body.deliveryInstructions ?? ''
-    if (country && !isPakistanCountry(country)) {
+    city = normalizeCityForPin(city, latitude, longitude)
+    if (!isPakistanCountry(body.country ?? '')) {
       throw new HttpError(400, 'Delivery addresses are only supported in Pakistan')
     }
-    if (country) country = 'Pakistan'
+    country = 'Pakistan'
     if (latitude != null && longitude != null && !isWithinPakistan(latitude, longitude)) {
       throw new HttpError(400, 'Delivery locations must be within Pakistan')
+    }
+    if (city === 'Karachi' && !country.trim()) country = 'Pakistan'
+
+    const composedLine =
+      formatCustomerLine({
+        houseNo,
+        street,
+        area: subCity,
+        city,
+        landmark,
+        line: body.line,
+      }) ||
+      formatStructuredLine({
+        street,
+        subCity,
+        city,
+        state,
+        postalCode,
+        country,
+        fallback: body.line,
+      })
+
+    if (!composedLine) {
+      throw new HttpError(400, 'Enter a street, area, city, or full address')
     }
 
     if (latitude == null || longitude == null) {
@@ -254,7 +243,7 @@ addressRouter.post('/', async (req, res, next) => {
         state,
         postalCode,
         country,
-        line: body.line,
+        line: composedLine,
       })
       if (geocoded) {
         if (!isPakistanPlace(geocoded)) {
@@ -262,7 +251,7 @@ addressRouter.post('/', async (req, res, next) => {
         }
         latitude = geocoded.latitude
         longitude = geocoded.longitude
-        // Only fill blank structured fields for routing — never overwrite user text.
+        // Only fill blank structured fields for routing â€” never overwrite user text.
         if (!street) street = geocoded.street
         if (!subCity) subCity = geocoded.subCity
         if (!city) city = geocoded.city
@@ -286,21 +275,23 @@ addressRouter.post('/', async (req, res, next) => {
       }
     }
 
-    const validated = validateCustomerAddress({
-      label: body.label,
-      recipientName,
-      phone,
-      houseNo,
-      street,
-      area: subCity,
-      city,
-      state,
-      country,
-      landmark,
-      deliveryInstructions,
-      latitude,
-      longitude,
-    })
+    if (latitude == null || longitude == null || !isWithinPakistan(latitude, longitude)) {
+      throw new HttpError(400, 'A verified map location within Pakistan is required')
+    }
+    const normalizedRegion = normalizePakistanRegion(state)
+    if (!normalizedRegion) {
+      throw new HttpError(400, 'Select a valid Pakistan province or region')
+    }
+    state = normalizedRegion
+    const finalLine =
+      formatCustomerLine({
+        houseNo,
+        street,
+        area: subCity,
+        city,
+        landmark,
+        line: composedLine,
+      }) || composedLine
 
     const count = await prisma.customerAddress.count({
       where: { customerId: req.user!.id },
@@ -309,21 +300,21 @@ addressRouter.post('/', async (req, res, next) => {
     const created = await prisma.customerAddress.create({
       data: {
         customerId: req.user!.id,
-        label: validated.label,
-        line: validated.line,
-        recipientName: validated.recipientName,
-        houseNo: validated.houseNo,
-        street: validated.street,
-        subCity: validated.area,
-        city: validated.city,
-        state: validated.state,
-        country: validated.country,
+        label: body.label,
+        line: finalLine,
+        recipientName,
+        houseNo,
+        street,
+        subCity,
+        city,
+        state,
+        country,
         postalCode,
-        landmark: validated.landmark,
-        phone: validated.phone,
-        deliveryInstructions: validated.deliveryInstructions,
-        latitude: validated.lat,
-        longitude: validated.lng,
+        landmark,
+        phone,
+        deliveryInstructions,
+        latitude,
+        longitude,
         isDefault: body.isDefault ?? count === 0,
       },
     })
@@ -337,11 +328,7 @@ addressRouter.post('/', async (req, res, next) => {
 
     res.status(201).json(mapAddress(created))
   } catch (error) {
-    next(
-      error instanceof z.ZodError
-        ? new HttpError(400, error.issues[0]?.message || 'Check the address')
-        : geocoderHttpError(error, 'save'),
-    )
+    next(error instanceof z.ZodError ? new HttpError(400, 'Check the address') : error)
   }
 })
 
@@ -375,7 +362,6 @@ addressRouter.patch('/:id', async (req, res, next) => {
       throw new HttpError(400, 'Map location must be within Pakistan')
     }
 
-    const label = body.label !== undefined ? body.label : existing.label
     const recipientName = body.recipientName !== undefined ? body.recipientName : existing.recipientName
     const houseNo = body.houseNo !== undefined ? body.houseNo : existing.houseNo
     const street = body.street !== undefined ? body.street : existing.street
@@ -383,12 +369,14 @@ addressRouter.patch('/:id', async (req, res, next) => {
       body.area !== undefined ? body.area : body.subCity !== undefined ? body.subCity : existing.subCity
     let city = body.city !== undefined ? body.city : existing.city
     const state = body.state !== undefined ? body.state : existing.state
-    const country = body.country !== undefined ? body.country : existing.country
+    let country = body.country !== undefined ? body.country : existing.country
     const postalCode = body.postalCode !== undefined ? body.postalCode : existing.postalCode
     const landmark = body.landmark !== undefined ? body.landmark : existing.landmark
     const phone = body.phone !== undefined ? body.phone : existing.phone
     const deliveryInstructions =
       body.deliveryInstructions !== undefined ? body.deliveryInstructions : existing.deliveryInstructions
+    city = normalizeCityForPin(city, latitude, longitude)
+    if (city === 'Karachi' && !String(country).trim()) country = 'Pakistan'
 
     const addressFieldsChanged =
       body.street !== undefined ||
@@ -401,6 +389,16 @@ addressRouter.patch('/:id', async (req, res, next) => {
       body.houseNo !== undefined ||
       body.line !== undefined
 
+    const finalLine =
+      formatCustomerLine({
+        houseNo,
+        street,
+        area: subCity,
+        city,
+        landmark,
+        line: body.line !== undefined ? body.line : existing.line,
+      }) || existing.line
+
     if (addressFieldsChanged && !coordsProvided) {
       latitude = null
       longitude = null
@@ -411,7 +409,7 @@ addressRouter.patch('/:id', async (req, res, next) => {
         state,
         postalCode,
         country,
-        line: body.line !== undefined ? body.line : existing.line,
+        line: finalLine,
       })
       if (geocoded && isPakistanPlace(geocoded)) {
         latitude = geocoded.latitude
@@ -419,43 +417,45 @@ addressRouter.patch('/:id', async (req, res, next) => {
       }
     }
 
-    const validated = validateCustomerAddress({
-      label,
-      recipientName,
-      phone,
-      houseNo,
-      street,
-      area: subCity,
-      city,
-      state,
-      country,
-      landmark,
-      deliveryInstructions,
-      latitude,
-      longitude,
-    })
+    const normalizedRegion = normalizePakistanRegion(String(state ?? ''))
+    const normalizedPhone = normalizePakistanPhone(String(phone ?? ''))
+    const countryText = String(country ?? '').trim()
+    const normalizedCountry = countryText && isPakistanCountry(countryText) ? 'Pakistan' : country
 
-    const nextIsDefault =
-      body.isDefault === true || (body.isDefault === undefined && existing.isDefault)
+    const eligibleForDefault = Boolean(
+      normalizedCountry === 'Pakistan' &&
+      normalizedRegion &&
+      normalizedPhone &&
+      latitude != null &&
+      longitude != null &&
+      isWithinPakistan(latitude, longitude)
+    )
+
+    if (body.isDefault === true && !eligibleForDefault) {
+      throw new HttpError(400, 'Complete a valid Pakistani address before setting it as default')
+    }
+
+    const nextIsDefault = body.isDefault === true ||
+      (body.isDefault === undefined && existing.isDefault && eligibleForDefault)
 
     const updated = await prisma.customerAddress.update({
       where: { id: existing.id },
       data: {
-        label: validated.label,
-        line: validated.line,
-        recipientName: validated.recipientName,
-        houseNo: validated.houseNo,
-        street: validated.street,
-        subCity: validated.area,
-        city: validated.city,
-        state: validated.state,
-        country: validated.country,
+        label: body.label,
+        line: finalLine,
+        recipientName,
+        houseNo,
+        street,
+        subCity,
+        city,
+        state: normalizedRegion ?? state,
+        country: normalizedCountry,
         postalCode,
-        landmark: validated.landmark,
-        phone: validated.phone,
-        deliveryInstructions: validated.deliveryInstructions,
-        latitude: validated.lat,
-        longitude: validated.lng,
+        landmark,
+        phone: normalizedPhone ?? phone,
+        deliveryInstructions,
+        latitude,
+        longitude,
         isDefault: nextIsDefault,
       },
     })
@@ -469,11 +469,7 @@ addressRouter.patch('/:id', async (req, res, next) => {
 
     res.json(mapAddress(updated))
   } catch (error) {
-    next(
-      error instanceof z.ZodError
-        ? new HttpError(400, error.issues[0]?.message || 'Check the address')
-        : geocoderHttpError(error, 'save'),
-    )
+    next(error instanceof z.ZodError ? new HttpError(400, 'Check the address') : error)
   }
 })
 

@@ -1,27 +1,31 @@
-import type { PromoCode } from '@prisma/client'
+import type { Prisma, PromoCode } from '@prisma/client'
 import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
-import {
-  checkPromoRestrictions,
-  promoStatus,
-  promoStoreIds,
-} from '../domain/promoPolicy.js'
 import { money } from './money.js'
 
-export type { PromoStatus } from '../domain/promoPolicy.js'
-export { promoStatus, promoStoreIds } from '../domain/promoPolicy.js'
+export type PromoStatus = 'live' | 'scheduled' | 'expired' | 'paused' | 'used_up'
 
-export type PromoDb = Pick<typeof prisma, 'promoRedemption'>
+export function promoStoreIds(promo: { storeIds: Prisma.JsonValue }): string[] {
+  return Array.isArray(promo.storeIds) ? promo.storeIds.map(String) : []
+}
 
 /** Number of times a promo was used. Cancelled orders do not count. */
-export async function promoUsage(promoId: string, customerId?: string, db: PromoDb = prisma) {
-  return db.promoRedemption.count({
+export async function promoUsage(promoId: string, customerId?: string) {
+  return prisma.promoRedemption.count({
     where: {
       promoId,
       ...(customerId ? { customerId } : {}),
       order: { status: { not: 'cancelled' } },
     },
   })
+}
+
+export function promoStatus(promo: PromoCode, used: number, now = new Date()): PromoStatus {
+  if (!promo.active) return 'paused'
+  if (promo.endsAt && now > promo.endsAt) return 'expired'
+  if (promo.startsAt && now < promo.startsAt) return 'scheduled'
+  if (promo.maxUses != null && used >= promo.maxUses) return 'used_up'
+  return 'live'
 }
 
 export function serializePromo(promo: PromoCode, used: number, now = new Date()) {
@@ -44,31 +48,24 @@ export function serializePromo(promo: PromoCode, used: number, now = new Date())
 /** Throws a clear error if this promo cannot be used for this order. */
 export async function assertPromoUsable(
   promo: PromoCode,
-  input: { storeId?: string; customerId?: string; now?: Date; db?: PromoDb },
+  input: { storeId: string; customerId?: string; now?: Date },
 ) {
   const now = input.now ?? new Date()
-  const context = {
-    storeId: input.storeId,
-    customerId: input.customerId,
-    now,
+  if (!promo.active) throw new HttpError(400, 'Promo code is not valid', 'PROMO_INVALID')
+  if (promo.startsAt && now < promo.startsAt) throw new HttpError(400, 'This promo has not started yet', 'PROMO_NOT_STARTED')
+  if (promo.endsAt && now > promo.endsAt) throw new HttpError(400, 'This promo has expired', 'PROMO_EXPIRED')
+  const stores = promoStoreIds(promo)
+  if (stores.length && !stores.includes(input.storeId)) {
+    throw new HttpError(400, 'This promo is not available at this store', 'PROMO_STORE')
   }
-
-  // Check cheap, count-independent restrictions first so invalid promos do not
-  // trigger usage queries.
-  const preliminary = checkPromoRestrictions(promo, context)
-  if (preliminary) {
-    throw new HttpError(preliminary.status, preliminary.message, preliminary.code)
+  if (promo.maxUses != null) {
+    const used = await promoUsage(promo.id)
+    if (used >= promo.maxUses) throw new HttpError(400, 'This promo has reached its usage limit', 'PROMO_LIMIT')
   }
-
-  const [used, customerUsed] = await Promise.all([
-    promo.maxUses != null ? promoUsage(promo.id, undefined, input.db) : Promise.resolve(0),
-    promo.perCustomerLimit != null && input.customerId
-      ? promoUsage(promo.id, input.customerId, input.db)
-      : Promise.resolve(0),
-  ])
-
-  const failure = checkPromoRestrictions(promo, { ...context, used, customerUsed })
-  if (failure) {
-    throw new HttpError(failure.status, failure.message, failure.code)
+  if (promo.perCustomerLimit != null && input.customerId) {
+    const mine = await promoUsage(promo.id, input.customerId)
+    if (mine >= promo.perCustomerLimit) {
+      throw new HttpError(400, 'You have already used this promo the maximum number of times', 'PROMO_CUSTOMER_LIMIT')
+    }
   }
 }

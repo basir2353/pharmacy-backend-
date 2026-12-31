@@ -1,6 +1,4 @@
-﻿import { normalizeDeliveryRadiusKm } from './deliveryArea.js'
-
-export type ChargeKind = 'DELIVERY' | 'SERVICE' | 'BFP'
+﻿export type ChargeKind = 'DELIVERY' | 'SERVICE' | 'BFP'
 export type AmountMode = 'FIXED' | 'PERCENT'
 export type PercentBase =
   | 'PRODUCT_SUBTOTAL'
@@ -48,6 +46,8 @@ export class DeliveryRuleConfigurationError extends Error {
     this.name = 'DeliveryRuleConfigurationError'
   }
 }
+
+export const MAX_DELIVERY_DISTANCE_KM = 30
 
 const ALLOWED_BASES: Record<ChargeKind, PercentBase[]> = {
   DELIVERY: ['PRODUCT_SUBTOTAL'],
@@ -121,7 +121,6 @@ function selectDeliveryRules(
   rules: ChargeRuleInput[],
   deliveryType: string,
   distanceKm?: number | null,
-  maxDeliveryRadiusKm?: number | null,
 ) {
   const activeDelivery = rules.filter(
     (item) => item.kind === 'DELIVERY' && item.active !== false,
@@ -142,18 +141,26 @@ function selectDeliveryRules(
     return sorted.length ? [sorted[0]] : []
   }
 
-  const safeDistance = Math.max(0, distanceKm)
-  const platformRadiusKm = normalizeDeliveryRadiusKm(maxDeliveryRadiusKm)
+  if (distanceKm != null && Number.isFinite(distanceKm)) {
+    const safeDistance = Math.max(0, distanceKm)
 
-  if (safeDistance > platformRadiusKm) {
-    throw new DeliveryRuleConfigurationError(
-      `Delivery is unavailable beyond ${platformRadiusKm} km.`,
-    )
+    if (safeDistance > MAX_DELIVERY_DISTANCE_KM) {
+      throw new DeliveryRuleConfigurationError(
+        `Delivery is unavailable beyond ${MAX_DELIVERY_DISTANCE_KM} km.`,
+      )
+    }
   }
 
   const tiered = scopedRules.filter(hasDistanceBounds)
   if (tiered.length === 0) return scopedRules
 
+  const safeDistance = Math.max(0, distanceKm)
+
+  if (safeDistance > MAX_DELIVERY_DISTANCE_KM) {
+    throw new DeliveryRuleConfigurationError(
+      `Delivery is unavailable beyond ${MAX_DELIVERY_DISTANCE_KM} km.`,
+    )
+  }
   const matched = tiered.filter((rule) => {
     const minOk = rule.minDistanceKm == null || safeDistance >= rule.minDistanceKm
     const maxOk = rule.maxDistanceKm == null || safeDistance < rule.maxDistanceKm
@@ -168,27 +175,6 @@ function selectDeliveryRules(
 
   if (matched.length === 1) return matched
 
-  // Legacy tiered stores with a bounded last tier still serve distances beyond
-  // it: charge the highest configured tier instead of failing at the boundary.
-  const hasOpenEndedTier = tiered.some((rule) => rule.maxDistanceKm == null)
-  const finiteUpperBounds = tiered
-    .map((rule) => rule.maxDistanceKm)
-    .filter((value): value is number => value != null && Number.isFinite(value))
-  const highestUpperBound = finiteUpperBounds.length
-    ? Math.max(...finiteUpperBounds)
-    : null
-
-  if (
-    !hasOpenEndedTier &&
-    highestUpperBound != null &&
-    safeDistance >= highestUpperBound
-  ) {
-    const highestTier = tiered
-      .filter((rule) => rule.maxDistanceKm === highestUpperBound)
-      .sort((a, b) => (b.minDistanceKm ?? 0) - (a.minDistanceKm ?? 0))[0]
-    if (highestTier) return [highestTier]
-  }
-
   throw new DeliveryRuleConfigurationError(
     `No ${deliveryType} delivery charge is configured for ${safeDistance} km. Please contact the pharmacy.`,
   )
@@ -202,12 +188,11 @@ function applyKind(
   service: number,
   distanceKm?: number | null,
   deliveryType = '',
-  maxDeliveryRadiusKm?: number | null,
 ) {
   const lines: AppliedCharge[] = []
   const selected =
     kind === 'DELIVERY'
-      ? selectDeliveryRules(rules, deliveryType, distanceKm, maxDeliveryRadiusKm)
+      ? selectDeliveryRules(rules, deliveryType, distanceKm)
       : rules.filter((item) => item.kind === kind && item.active !== false)
 
   for (const rule of selected) {
@@ -258,7 +243,6 @@ export function calculateCharges(
   deliveryType: string,
   rules: ChargeRuleInput[],
   distanceKm?: number | null,
-  maxDeliveryRadiusKm?: number | null,
 ): ChargeBreakdown {
   const delivery = applyKind(
     'DELIVERY',
@@ -268,7 +252,6 @@ export function calculateCharges(
     0,
     distanceKm,
     deliveryType,
-    maxDeliveryRadiusKm,
   )
   const service = applyKind('SERVICE', rules, productSubtotal, delivery.total, 0)
   const bfp = applyKind('BFP', rules, productSubtotal, delivery.total, service.total)

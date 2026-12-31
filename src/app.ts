@@ -59,8 +59,6 @@ import {
 } from './routes/scannerAssistance.js'
 import { customerSafetyRouter } from './routes/customerSafety.js'
 import { adminSafetyRouter } from './routes/adminSafety.js'
-import { adminClarificationsRouter, adminClinicalRouter } from './routes/clinical.js'
-import { adminConsultationsRouter, consultationsRouter } from './routes/consultations.js'
 import { env } from './env.js'
 
 export function createApp() {
@@ -164,13 +162,9 @@ export function createApp() {
   app.use('/admin/payouts', payoutsRouter)
   app.use('/admin/store-compliance', storeComplianceRouter)
   app.use('/admin/loyalty', adminLoyaltyRouter)
-  app.use('/admin/clinical', adminClinicalRouter)
-  app.use('/admin/consultations', adminConsultationsRouter)
-  app.use('/consultations', consultationsRouter)
   app.use('/admin/prescription-quotes', prescriptionQuoteRouter)
   app.use('/admin/analytics', analyticsRouter)
   app.use('/loyalty', customerLoyaltyRouter)
-  app.use('/admin', adminClarificationsRouter)
   app.use('/admin', teamRouter)
   app.use('/admin', adminRouter)
 

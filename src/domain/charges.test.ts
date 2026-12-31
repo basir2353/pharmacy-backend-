@@ -1,10 +1,6 @@
 ﻿import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  calculateCharges,
-  DeliveryRuleConfigurationError,
-  type ChargeRuleInput,
-} from './charges.js'
+import { calculateCharges, DeliveryRuleConfigurationError, type ChargeRuleInput } from './charges.js'
 import { validateDeliveryCity } from './deliveryArea.js'
 
 const rules: ChargeRuleInput[] = [
@@ -89,67 +85,41 @@ test('distance-based delivery charges lower fees for nearby places and raise fee
   assert.equal(far.deliveryZoneLabel, 'Far (8+ km)')
 })
 
-test('platform radius eligibility ignores city text and legacy city lists', () => {
-  const otherCityText = {
+test('out-of-city delivery orders are rejected by city mismatch or exceeding city radius', () => {
+  const sameCity = validateDeliveryCity({
     storeName: 'Ali Pharmacy',
-    storeCity: 'Karachi',
-    storeAddress: 'Tariq Road, Karachi',
-    storeCountry: 'Pakistan',
-    deliveryCities: ['Karachi'],
-    maxDeliveryDistanceKm: 40,
-    customerCity: 'Islamabad',
-    customerLine: 'F-10, Islamabad',
-    customerCountry: 'Pakistan',
-    deliveryRadiusKm: 1825,
-    distanceKm: 1435.11,
-  }
-  assert.equal(validateDeliveryCity(otherCityText).allowed, true)
+    storeCity: 'Alpha',
+    storeCountry: 'Testland',
+    maxDeliveryDistanceKm: 30,
+    customerCity: 'Alpha City',
+    customerCountry: 'Testland',
+    distanceKm: 6.4,
+  })
+  assert.equal(sameCity.allowed, true)
 
-  const tooFar = validateDeliveryCity({ ...otherCityText, distanceKm: 1825.01 })
+  const otherCity = validateDeliveryCity({
+    storeName: 'Ali Pharmacy',
+    storeCity: 'Alpha',
+    storeCountry: 'Testland',
+    maxDeliveryDistanceKm: 30,
+    customerCity: 'Beta',
+    customerCountry: 'Testland',
+    distanceKm: 12,
+  })
+  assert.equal(otherCity.allowed, false)
+  assert.match(otherCity.reason ?? '', /out-of-city/i)
+
+  const tooFar = validateDeliveryCity({
+    storeName: 'Ali Pharmacy',
+    storeCity: 'Alpha',
+    storeCountry: 'Testland',
+    maxDeliveryDistanceKm: 30,
+    customerCity: 'Alpha',
+    customerCountry: 'Testland',
+    distanceKm: 42.5,
+  })
   assert.equal(tooFar.allowed, false)
-  assert.match(tooFar.reason ?? '', /1825 km/i)
-})
-
-test('delivery pricing applies the configured platform radius inclusively', () => {
-  const exact = calculateCharges(20, 'standard', rules, 1825, 1825)
-  assert.equal(exact.deliveryCharge, 0)
-  assert.throws(
-    () => calculateCharges(20, 'standard', rules, 1825.01, 1825),
-    {
-      name: 'DeliveryRuleConfigurationError',
-      message: /Delivery is unavailable beyond 1825 km/,
-    },
-  )
-
-  const smallerRadiusExact = calculateCharges(20, 'standard', rules, 10, 10)
-  assert.equal(smallerRadiusExact.deliveryCharge, 0)
-  assert.throws(
-    () => calculateCharges(20, 'standard', rules, 10.01, 10),
-    {
-      name: 'DeliveryRuleConfigurationError',
-      message: /Delivery is unavailable beyond 10 km/,
-    },
-  )
-})
-
-test('flat delivery rules stay flat and zero-rule delivery keeps zero charge', () => {
-  const flatExpress = calculateCharges(20, 'express', rules, 1400, 1825)
-  assert.equal(flatExpress.deliveryCharge, 4.5)
-
-  const noRules = calculateCharges(20, 'standard', [], 100, 1825)
-  assert.equal(noRules.deliveryCharge, 0)
-  assert.equal(noRules.total, 20)
-})
-
-test('distances beyond the last bounded tier use the highest configured tier', () => {
-  const legacyBoundedTiers: ChargeRuleInput[] = [
-    { kind: 'DELIVERY', label: 'Nearby', mode: 'FIXED', amount: 2, percentBase: null, deliveryType: 'standard', minDistanceKm: 0, maxDistanceKm: 3 },
-    { kind: 'DELIVERY', label: 'Top tier', mode: 'FIXED', amount: 5, percentBase: null, deliveryType: 'standard', minDistanceKm: 3, maxDistanceKm: 10 },
-  ]
-
-  const beyond = calculateCharges(30, 'standard', legacyBoundedTiers, 250, 1825)
-  assert.equal(beyond.deliveryCharge, 5)
-  assert.equal(beyond.deliveryZoneLabel, 'Top tier')
+  assert.match(tooFar.reason ?? '', /30 km/i)
 })
 
 

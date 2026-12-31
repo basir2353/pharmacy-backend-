@@ -1,10 +1,4 @@
 
-import { prisma } from '../lib/prisma.js'
-import {
-  DELIVERY_RADIUS_KM,
-  isValidDeliveryRadiusKm,
-  normalizeDeliveryRadiusKm,
-} from '../domain/deliveryArea.js'
 import {
   buildCurrencyConfig,
   normalizeCurrency,
@@ -51,7 +45,6 @@ export type MobileHealthTip = {
 export type MobileConfig = {
   heroLight: string
   heroBold: string
-  deliveryRadiusKm: number
   currency: AppCurrency
   currencyCode: 'PKR' | 'USD'
   currencyConfig: CurrencyConfig
@@ -72,7 +65,6 @@ export type MobileConfig = {
 export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
   heroLight: 'Find Your',
   heroBold: 'Medicines Fast',
-  deliveryRadiusKm: DELIVERY_RADIUS_KM,
   currency: 'Rs',
   currencyCode: 'PKR',
   currencyConfig: buildCurrencyConfig('PKR'),
@@ -138,18 +130,6 @@ export const DEFAULT_MOBILE_CONFIG: MobileConfig = {
     pickupEtaMinutes: 40,
     defaultDistanceKm: 2.4,
   },
-}
-
-export { isValidDeliveryRadiusKm, normalizeDeliveryRadiusKm }
-
-export async function getDeliveryRadiusKm(
-  db: Pick<typeof prisma, 'setting'> = prisma,
-): Promise<number> {
-  const setting = await db.setting.findUnique({
-    where: { id: 'default' },
-    select: { mobileConfig: true, currency: true },
-  })
-  return normalizeMobileConfig(setting?.mobileConfig, setting?.currency).deliveryRadiusKm
 }
 
 function normalizePaymentMethods(raw: unknown): MobilePaymentMethod[] {
@@ -237,7 +217,6 @@ export function normalizeMobileConfig(raw: unknown, currencyOverride?: unknown):
   return {
     heroLight: value.heroLight?.trim() || DEFAULT_MOBILE_CONFIG.heroLight,
     heroBold: value.heroBold?.trim() || DEFAULT_MOBILE_CONFIG.heroBold,
-    deliveryRadiusKm: normalizeDeliveryRadiusKm(value.deliveryRadiusKm),
     currency: normalizeCurrency(resolved.code),
     currencyCode: normalizeCurrencyCode(resolved.code),
     currencyConfig: resolved,

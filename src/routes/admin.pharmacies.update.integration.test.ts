@@ -91,6 +91,7 @@ before(async () => {
       phone: '',
       pharmacist: 'Temp Pharmacist',
       status: 'active',
+      deliveryCities: [],
     },
   })
   assert.equal(created.status, 201)
@@ -113,35 +114,6 @@ after(async () => {
     server.close((error) => (error ? reject(error) : resolve()))
   })
   await prisma.$disconnect()
-})
-
-test('new store seeds open-ended 30.01 km+ tiers without writing legacy per-store radius', async () => {
-  const store = await prisma.store.findUniqueOrThrow({ where: { id: storeId } })
-  assert.equal(store.maxDeliveryDistanceKm, null)
-  assert.deepEqual(store.deliveryCities, [])
-  assert.equal(store.area, '')
-
-  const openTiers = await prisma.chargeRule.findMany({
-    where: {
-      storeId,
-      kind: 'DELIVERY',
-      deliveryType: { in: ['standard', 'express'] },
-      maxDistanceKm: null,
-    },
-    orderBy: { deliveryType: 'asc' },
-  })
-  assert.deepEqual(
-    openTiers.map((rule) => ({
-      deliveryType: rule.deliveryType,
-      amount: Number(rule.amount),
-      minDistanceKm: rule.minDistanceKm,
-      maxDistanceKm: rule.maxDistanceKm,
-    })),
-    [
-      { deliveryType: 'express', amount: 350, minDistanceKm: 30.01, maxDistanceKm: null },
-      { deliveryType: 'standard', amount: 300, minDistanceKm: 30.01, maxDistanceKm: null },
-    ],
-  )
 })
 
 test('unauthorized customer cannot PATCH pharmacy', async () => {
@@ -191,10 +163,10 @@ test('admin can update store fields; PK pin makes store customer-listable', asyn
       name: 'Temp Edit Test Pharmacy',
       address: 'Verified test address block for Admin edit flow',
       city: 'Karachi',
-      area: 'Clifton Block 5',
       country: 'Pakistan',
       phone: '+92 300 0000000',
       pharmacist: 'Temp Pharmacist',
+      deliveryCities: ['Karachi'],
       mapLat: 24.9201,
       mapLng: 67.0701,
       isOpen: true,
@@ -211,13 +183,11 @@ test('admin can update store fields; PK pin makes store customer-listable', asyn
 
   const updated = await prisma.store.findUniqueOrThrow({ where: { id: storeId } })
   assert.equal(updated.city, 'Karachi')
-  assert.equal(updated.area, 'Clifton Block 5')
   assert.equal(updated.country, 'Pakistan')
   assert.equal(updated.phone, '+92 300 0000000')
-  assert.equal(updated.maxDeliveryDistanceKm, null)
   assert.equal(updated.mapLat, 24.9201)
   assert.equal(updated.mapLng, 67.0701)
-  assert.deepEqual(updated.deliveryCities, [])
+  assert.deepEqual(updated.deliveryCities, ['Karachi'])
   assert.equal(updated.openUntil, '10:00 PM')
   assert.equal(
     isCustomerListableStore({
@@ -236,35 +206,6 @@ test('admin can update store fields; PK pin makes store customer-listable', asyn
   assert.equal(catalog.status, 200)
   const stores = (catalog.body as { stores: Array<{ id: string }> }).stores
   assert.ok(stores.some((store) => store.id === storeId))
-})
-
-test('fresh admin snapshot GET reads back saved address, city, area, coordinates and radius', async () => {
-  const snapshot = await api('GET', '/admin/snapshot', {
-    token: tokenFor(adminUser, 'ADMIN'),
-  })
-  assert.equal(snapshot.status, 200)
-  const pharmacies = (snapshot.body as {
-    pharmacies: Array<Record<string, unknown>>
-  }).pharmacies
-  const saved = pharmacies.find((item) => item.id === storeId)
-  assert.ok(saved, 'saved pharmacy should be present in a fresh snapshot GET')
-  assert.equal(saved.address, 'Verified test address block for Admin edit flow')
-  assert.equal(saved.city, 'Karachi')
-  assert.equal(saved.area, 'Clifton Block 5')
-  assert.equal(saved.mapLat, 24.9201)
-  assert.equal(saved.mapLng, 67.0701)
-  assert.equal(saved.maxDeliveryDistanceKm, 1825)
-})
-
-test('legacy per-store radius and city fields are ignored on PATCH', async () => {
-  const response = await api('PATCH', `/admin/pharmacies/${storeId}`, {
-    token: tokenFor(adminUser, 'ADMIN'),
-    body: { maxDeliveryDistanceKm: 5, deliveryCities: ['Lahore'] },
-  })
-  assert.equal(response.status, 204)
-  const store = await prisma.store.findUniqueOrThrow({ where: { id: storeId } })
-  assert.equal(store.maxDeliveryDistanceKm, null)
-  assert.deepEqual(store.deliveryCities, [])
 })
 
 test('clearing map pin removes store from customer listing without inventing data', async () => {
