@@ -6,12 +6,12 @@ import { HttpError } from '../lib/http.js'
 import { prisma } from '../lib/prisma.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import {
-  assertDeliveryAddress,
   checkoutAddressInputSchema,
   deliveryAddressSchema,
+  parseCheckoutDeliveryAddress,
   pickupContactSchema,
-  resolveCheckoutCoords,
 } from '../services/deliveryAddress.js'
+import { formatCheckoutValidationError } from '../services/checkoutValidation.js'
 import { validateAddressTextVsGps } from '../services/deliveryAddressConsistency.js'
 import { checkoutRiderContact } from '../domain/checkoutPolicy.js'
 import { codPayload } from '../services/cod.js'
@@ -205,41 +205,11 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
       addressLine = ''
     } else {
       const raw = (body.address ?? {}) as Record<string, unknown>
-      const lineParts = String(body.addressLine ?? raw.line ?? '')
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean)
-      const textOr = (value: unknown, fallback: string, min = 2) => {
-        const text = String(value ?? '').trim()
-        return text.length >= min ? text : fallback
-      }
-      let cityGuess = lineParts.length >= 2 ? lineParts[lineParts.length - 1] : 'City'
-      if (/^[A-Z]{2}$/i.test(cityGuess) && lineParts.length >= 3) {
-        cityGuess = lineParts[lineParts.length - 2]
-      } else {
-        cityGuess = cityGuess.replace(/\s+[A-Z]{2}$/i, '').trim() || cityGuess
-      }
-      // Pad 1-character saved fields (e.g. area "d") so checkout is not blocked after card pay.
-      const pad = (value: unknown, fallback: string) => {
-        const text = String(value ?? '').trim()
-        if (!text) return fallback
-        return text.length >= 2 ? text : `${text}${fallback}`.slice(0, 80)
-      }
-      const address = assertDeliveryAddress(
-        deliveryAddressSchema.parse({
-          label: textOr(raw.label, 'Home', 1),
-          recipientName: textOr(raw.recipientName, textOr(body.recipientName, 'Customer')),
-          phone: textOr(raw.phone, textOr(body.recipientPhone, '+10000000000', 8), 8),
-          houseNo: textOr(raw.houseNo, 'N/A', 1),
-          street: pad(raw.street, lineParts[0] || body.addressLine || 'Address'),
-          area: pad(raw.area, 'Local area'),
-          city: pad(raw.city, cityGuess.length >= 2 ? cityGuess : 'City'),
-          landmark: String(raw.landmark ?? '').trim(),
-          deliveryInstructions: String(raw.deliveryInstructions ?? '').trim(),
-          ...resolveCheckoutCoords(raw),
-          isDefault: Boolean(raw.isDefault),
-        }),
-      )
+      const address = parseCheckoutDeliveryAddress(raw, {
+        recipientName: body.recipientName,
+        recipientPhone: body.recipientPhone,
+        addressLine: body.addressLine,
+      })
       const consistency = validateAddressTextVsGps({
         city: address.city,
         area: address.area,
@@ -308,17 +278,7 @@ customerOrderRouter.post('/checkout', async (req, res, next) => {
     })
   } catch (error) {
     if (error instanceof z.ZodError) {
-      const issue = error.issues[0]
-      const field = issue?.path?.length ? String(issue.path[issue.path.length - 1]) : ''
-      const message = issue?.message || 'Check the order details'
-      next(
-        new HttpError(
-          400,
-          field && /at least 2 character/i.test(message)
-            ? `Complete the ${field} field (at least 2 characters)`
-            : message,
-        ),
-      )
+      next(new HttpError(400, formatCheckoutValidationError(error)))
       return
     }
     next(error)

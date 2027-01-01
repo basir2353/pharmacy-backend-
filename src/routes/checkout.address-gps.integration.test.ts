@@ -91,6 +91,8 @@ test('checkout rejects Karachi city with Islamabad GPS pin', async () => {
         street: 'Lane',
         area: 'Local area',
         houseNo: '1',
+        state: 'Sindh',
+        country: 'Pakistan',
         lat: 33.6844,
         lng: 73.0479,
         recipientName: 'Addr GPS QA',

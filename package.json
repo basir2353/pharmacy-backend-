@@ -7,7 +7,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/domain/charges.test.ts src/services/storeReviews.test.ts src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/services/chatPagination.test.ts src/services/medicineEquivalenceRules.test.ts src/services/orderStatus.test.ts src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/scanMatching.test.ts src/services/cod.test.ts",
+    "test": "tsx --test src/domain/charges.test.ts src/services/storeReviews.test.ts src/services/aiAssistant.test.ts src/services/pharmacistChat.test.ts src/services/chatPagination.test.ts src/services/medicineEquivalenceRules.test.ts src/services/orderStatus.test.ts src/services/checkoutValidation.test.ts src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/scanMatching.test.ts src/services/cod.test.ts",
     "test:scan": "tsx --test src/services/scanOcr.test.ts src/services/scanOcr.recognize.test.ts src/services/medicineAlternatives.test.ts src/services/scanMatching.test.ts src/services/scannerAdminService.test.ts src/services/medicineSafety.test.ts src/services/offlineSync.test.ts",
     "test:safety": "tsx --test src/services/medicineSafety.test.ts src/routes/medicineSafety.integration.test.ts",
     "test:phase4": "tsx --test src/services/offlineSync.test.ts src/routes/offlineSync.integration.test.ts src/services/medicineSafety.test.ts src/services/scanMatching.test.ts",

@@ -77,7 +77,7 @@ export function formatAddressLine(input: {
   return String(input.line ?? '').trim()
 }
 
-export function assertDeliveryAddress(input: DeliveryAddressInput) {
+export function assertDeliveryAddress(input: unknown) {
   const parsed = deliveryAddressSchema.parse(input)
   const line = formatAddressLine(parsed)
   if ((parsed.lat == null) !== (parsed.lng == null)) {
@@ -88,6 +88,56 @@ export function assertDeliveryAddress(input: DeliveryAddressInput) {
   }
   if (!line) throw new HttpError(400, 'Enter a complete delivery address')
   return { ...parsed, phone: normalizePakistanPhone(parsed.phone)!, state: normalizePakistanRegion(parsed.state)!, country: 'Pakistan', line }
+}
+
+/**
+ * Rebuild the delivery address payload submitted to `/orders/checkout`.
+ * Client-supplied state/country are validated through `deliveryAddressSchema`
+ * rather than dropped or invented; missing/invalid values fail validation.
+ */
+export function parseCheckoutDeliveryAddress(
+  raw: Record<string, unknown>,
+  fallback: {
+    recipientName?: string
+    recipientPhone?: string
+    addressLine?: string
+  } = {},
+) {
+  const lineParts = String(fallback.addressLine ?? raw.line ?? '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+  const textOr = (value: unknown, fallbackText: string, min = 2) => {
+    const text = String(value ?? '').trim()
+    return text.length >= min ? text : fallbackText
+  }
+  let cityGuess = lineParts.length >= 2 ? lineParts[lineParts.length - 1] : 'City'
+  if (/^[A-Z]{2}$/i.test(cityGuess) && lineParts.length >= 3) {
+    cityGuess = lineParts[lineParts.length - 2]
+  } else {
+    cityGuess = cityGuess.replace(/\s+[A-Z]{2}$/i, '').trim() || cityGuess
+  }
+  // Pad 1-character saved fields (e.g. area "d") so checkout is not blocked after card pay.
+  const pad = (value: unknown, fallbackText: string) => {
+    const text = String(value ?? '').trim()
+    if (!text) return fallbackText
+    return text.length >= 2 ? text : `${text}${fallbackText}`.slice(0, 80)
+  }
+  return assertDeliveryAddress({
+    label: textOr(raw.label, 'Home', 1),
+    recipientName: textOr(raw.recipientName, textOr(fallback.recipientName, 'Customer')),
+    phone: textOr(raw.phone, textOr(fallback.recipientPhone, '+10000000000', 8), 8),
+    houseNo: textOr(raw.houseNo, 'N/A', 1),
+    street: pad(raw.street, lineParts[0] || fallback.addressLine || 'Address'),
+    area: pad(raw.area, 'Local area'),
+    city: pad(raw.city, cityGuess.length >= 2 ? cityGuess : 'City'),
+    state: raw.state,
+    country: raw.country,
+    landmark: String(raw.landmark ?? '').trim(),
+    deliveryInstructions: String(raw.deliveryInstructions ?? '').trim(),
+    ...resolveCheckoutCoords(raw),
+    isDefault: Boolean(raw.isDefault),
+  })
 }
 
 /**
